@@ -15,9 +15,19 @@
     (min (+ prev-state step) end)))
 
 
-(defmethod action/action-fn :counter
-  [_]
-  do-count)
+(action/defaction action/action-fn
+                  :counter
+                  "Increment a stateful counter"
+                  {:params-schema
+                   [:map
+                    [:start {:optional true} number?]
+                    [:step {:optional true} number?]
+                    [:end {:optional true} number?]]
+                   :effects "pure"
+                   :notes ""
+                   :example {:name :page :params {:start 0 :step 1 :end 10}}}
+                  [_]
+                  do-count)
 
 
 (defmethod action/prep :counter

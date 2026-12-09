@@ -7,12 +7,11 @@ Ring/Jetty server. Collet, the application and embedded Datalevin run in one JVM
 ## Development
 
 Run `bb workbench:prepare` from the repository root before starting source
-Workbench. It writes an ignored compatibility manifest under
-`target/workbench-knowledge/` using the existing version resolver, without building
-UI/JARs or installing dependencies. Regenerate and restart Workbench after package
-versions change. Packaged resources take precedence over this development file.
-Without a manifest MCP returns null dependency versions and recipes, with
-preparation guidance.
+Workbench. It writes generated action catalogues and the compatibility manifest
+under the ignored `target/workbench-knowledge/` directory. Regenerate and restart
+Workbench after action metadata or package versions change. A packaged Workbench
+reads these resources from its JAR. Without a manifest MCP returns null dependency
+versions and recipes, with preparation guidance.
 
 Start the worktree nREPL as described in [REPL workflow](repl-workflow.md), then:
 

@@ -1,18 +1,22 @@
 (ns collet.main-test
   (:require
    [clj-test-containers.core :as tc]
+   [clojure.edn :as edn]
    [clojure.java.io :as io]
    [clojure.java.shell :refer [sh]]
    [clojure.string :as string]
    [clojure.test :refer [deftest is testing]]
    [clojure.tools.cli :as tools.cli]
+   [collet.actions.file :as file]
    [collet.aws :as aws]
    [collet.core :as collet]
    [collet.main :as sut]
-   [collet.test-containers :as containers])
+   [collet.test-containers :as containers]
+   [collet.workbench.knowledge :as knowledge])
   (:import
    [java.nio.file FileVisitOption Files LinkOption Path]
    [java.nio.file.attribute FileAttribute]
+   [java.util.jar JarFile]
    [java.util.regex Pattern]))
 
 
@@ -154,6 +158,36 @@
                (collet/close ctx)))))
         (finally
          (delete-tree! data-dir))))))
+
+
+(deftest ^:integration packaged-action-catalogues-test
+  (with-open [jar (JarFile. "target/collet.jar")]
+    (let [prefix      "collet/catalogue/"
+          modules     (:catalogues (knowledge/index))
+          expected    (set (map #(str prefix % ".edn") modules))
+          bundled     (into #{}
+                            (comp (map #(.getName %))
+                                  (filter #(and (string/starts-with? % prefix) (string/ends-with? % ".edn"))))
+                            (enumeration-seq (.entries jar)))
+          descriptors (mapcat (fn [path]
+                                (let [content (slurp (.getInputStream jar (.getJarEntry jar path)))]
+                                  (is (= (slurp (io/file "../target/workbench-knowledge" path)) content) path)
+                                  (edn/read-string content)))
+                       (sort bundled))
+          by-type     (into {} (map (juxt :type identity)) descriptors)
+          sink        (get by-type ::file/sink)
+          read        (get by-type ::file/read)]
+      (is (= expected bundled))
+      (is (= (count descriptors) (count by-type)))
+      (is (= file/file-params-spec (:params-schema sink)))
+      (is (= (:doc (meta #'file/write-into-file)) (:purpose sink)))
+      (is (= (:params-schema (:collet.action/catalogue (meta #'file/read-file))) (:params-schema read)))
+      (is (= ::file/read (:type (edn/read-string (:example read)))))
+      (doseq [{:keys [package namespace]} descriptors
+              :when (not= "collet-core" package)]
+        (let [path (string/replace namespace "." "/")]
+          (is (nil? (.getJarEntry jar (str path ".clj"))) namespace)
+          (is (nil? (.getJarEntry jar (str path "__init.class"))) namespace))))))
 
 
 (deftest ^:integration pipeline-execution-test

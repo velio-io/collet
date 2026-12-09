@@ -1,11 +1,11 @@
 {:collet/artifact
- {:description       "JSLT actions for Collet"
-  :public-namespaces [collet.actions.jslt]
-  :publish?          true
-  :kind              :library
-  :catalogue         "collet/catalogue/collet-action-jslt.edn"}
-
- :paths ["src" "resources"]
+ {:description          "JSLT actions for Collet"
+  :public-namespaces    [collet.actions.jslt]
+  :publish?             true
+  :kind                 :library
+  :catalogue            "collet/catalogue/collet-action-jslt.edn"
+  :catalogue-namespaces [collet.actions.jslt]}
+ :paths ["src"]
  :deps {org.clojure/clojure         {:mvn/version "1.12.6"}
         io.velio/collet-core        {:local/root "../collet-core"}
         metosin/malli               {:mvn/version "0.20.3"}

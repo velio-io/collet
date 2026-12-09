@@ -36,8 +36,9 @@ The application library JAR can be installed independently with
 
 ## Local Docker image
 
-The Docker build context must be the repository root because the builder consumes
-the Kmono workspace, root build implementation, core, and application packages:
+The Docker build context must be the repository root. The builder uses the Kmono
+workspace and action sources to generate the Workbench catalogue. It prepares the
+pinned development LLM SDK snapshot in the builder stage.
 
 ```shell
 docker build -f collet-app/Dockerfile -t collet .

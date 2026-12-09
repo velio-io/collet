@@ -45,7 +45,7 @@
   (fn [{::keys [rate-limiter] :as options}]
     (if (some? rate-limiter)
       (dh/with-rate-limiter {:ratelimiter rate-limiter}
-        (func (dissoc options ::rate-limiter)))
+                            (func (dissoc options ::rate-limiter)))
       (func options))))
 
 
@@ -187,11 +187,11 @@
                    (assoc :body (charred/write-json-str body))
 
                    :always (assoc :method
-                                  method
-                                  :throw-exceptions
-                                  false
-                                  :http-client
-                                  (or (:http-client req-map) {:redirect-policy :normal})))
+                             method
+                             :throw-exceptions
+                             false
+                             :http-client
+                             (or (:http-client req-map) {:redirect-policy :normal})))
         response ((or *transport* http-request) request)]
     (cond-> response
       (= as :json) (update :body read-json keywordize))))
@@ -243,20 +243,38 @@
    (utils/assoc-some {:url         url
                       :method      method
                       :form-params (->> (utils/assoc-some {}
-                                          :client_id client-id
-                                          :client_secret client-secret
-                                          :grant_type grant-type
-                                          :scope (->scope scope))
+                                         :client_id client-id
+                                         :client_secret client-secret
+                                         :grant_type grant-type
+                                         :scope (->scope scope))
                                         (merge auth-data))
                       :as          as
                       :keywordize  keywordize}
-     :basic-auth basic-auth
-     :headers headers)))
+    :basic-auth basic-auth
+    :headers headers)))
 
 
-(defmethod action/action-fn ::oauth2
-  [_]
-  get-oauth2-token)
+(action/defaction action/action-fn
+                  ::oauth2
+                  "Obtain an OAuth2 access token"
+                  {:params-schema
+                   [:map
+                    [:url [:or :string [:vector :any]]]
+                    [:method {:optional true} [:enum :get :post]]
+                    [:client-id {:optional true} :string]
+                    [:client-secret {:optional true} :string]
+                    [:scope {:optional true} [:or :string [:vector :any]]]
+                    [:grant-type {:optional true} :string]
+                    [:auth-data {:optional true} :map]
+                    [:basic-auth {:optional true} [:tuple :string :string]]]
+                   :effects "network request"
+                   :notes ""
+                   :example
+                   {:name      :token
+                    :selectors {secret [:config :client-secret]}
+                    :params    {:url "https://example.test/token" :client-secret secret}}}
+                  [_]
+                  get-oauth2-token)
 
 
 (def ^:private oauth-sessions (atom {}))
@@ -342,14 +360,14 @@
                                        :as          :json
                                        :timeout     timeout
                                        :form-params (utils/assoc-some
-                                                      {:grant_type (name (or grant-type :refresh_token))}
-                                                      :client_id client-id
-                                                      :client_secret client-secret
-                                                      :refresh_token (or refresh refresh-token)
-                                                      :scope (->scope scope))})
-                _        (when-not (<= 200 (:status response) 299)
-                           (close-body! response)
-                           (throw (failure "oauth-token-failed" "OAuth token exchange failed.")))
+                                                     {:grant_type (name (or grant-type :refresh_token))}
+                                                     :client_id client-id
+                                                     :client_secret client-secret
+                                                     :refresh_token (or refresh refresh-token)
+                                                     :scope (->scope scope))})
+                _ (when-not (<= 200 (:status response) 299)
+                    (close-body! response)
+                    (throw (failure "oauth-token-failed" "OAuth token exchange failed.")))
                 {:keys [access_token expires_in refresh_token]} (:body (decode-response {:as :json} response))]
             (when-not (and (string? access_token) (not (string/blank? access_token)) (pos-int? expires_in))
               (throw (failure "invalid-oauth-token" "OAuth response must contain a token and expiry.")))
@@ -506,21 +524,21 @@
                    (when (< index size)
                      (cons (load! index) (step (inc index))))))]
     (with-meta
-     (reify
-      Sequential
-      Seqable
-      (seq [_] (seq (step 0)))
+      (reify
+       Sequential
+       Seqable
+       (seq [_] (seq (step 0)))
 
-      Counted
-      (count [_] size)
+       Counted
+       (count [_] size)
 
-      Iterable
-      (iterator [_] (SeqIterator. (step 0)))
+       Iterable
+       (iterator [_] (SeqIterator. (step 0)))
 
-      Closeable
-      (close [_] (close!)))
-     {:ds-seq       true
-      :collet/close close!})))
+       Closeable
+       (close [_] (close!)))
+      {:ds-seq       true
+       :collet/close close!})))
 
 
 (defn- paginated-request [{:keys [pagination] :as initial}]
@@ -555,8 +573,8 @@
                 [next finished? batch-count]
                 (try
                   (let [rows (or (select/select items-path response) [])
-                        _    (when-not (and (sequential? rows) (every? map? rows))
-                               (throw (failure "invalid-http-page" "Pagination items must be a sequence of records.")))
+                        _ (when-not (and (sequential? rows) (every? map? rows))
+                            (throw (failure "invalid-http-page" "Pagination items must be a sequence of records.")))
                         next (case mode
                                (:page :offset) (+ number step)
                                (:body-cursor :body-url) (select/select next-path response)
@@ -611,11 +629,11 @@
 
 (defn poll [{:keys [poll] :as options}]
   (let [{:keys [until fail-when interval-ms deadline-ms] :or {interval-ms 1000 deadline-ms 120000}} poll
-        _         (when-not (and (conditions/valid-condition? until)
-                                 (or (nil? fail-when) (conditions/valid-condition? fail-when))
-                                 (pos-int? interval-ms)
-                                 (pos-int? deadline-ms))
-                    (throw (failure "invalid-http-poll" "Polling requires a condition and positive interval and deadline.")))
+        _ (when-not (and (conditions/valid-condition? until)
+                         (or (nil? fail-when) (conditions/valid-condition? fail-when))
+                         (pos-int? interval-ms)
+                         (pos-int? deadline-ms))
+            (throw (failure "invalid-http-poll" "Polling requires a condition and positive interval and deadline.")))
         complete? (conditions/compile-conditions until)
         failed?   (when fail-when (conditions/compile-conditions fail-when))
         executor  (Executors/newVirtualThreadPerTaskExecutor)
@@ -638,10 +656,62 @@
       (finally (.cancel job true) (.shutdownNow executor)))))
 
 
-(defmethod action/action-fn ::request [_] request)
+(action/defaction
+ action/action-fn
+ ::request
+ "Fetch data from an HTTP service"
+ {:params-schema
+  [:map
+   [:url [:or :string [:vector :any]]]
+   [:method {:optional true} [:enum :get :post :put :delete :head :options :trace]]
+   [:headers {:optional true} :map]
+   [:query-params {:optional true} :map]
+   [:unexceptional-status {:optional true} [:set :int]]
+   [:body {:optional true} :any]
+   [:keywordize {:optional true} :boolean]
+   [:as {:optional true} [:enum :json :auto :text :stream :byte-array]]
+   [:content-type {:optional true} [:enum :json]]
+   [:accept {:optional true} [:enum :json]]
+   [:rate {:optional true} number?]
+   [:auth {:optional true} :map]
+   [:pagination {:optional true} :map]
+   [:retry {:optional true} :map]
+   [:empty-body {:optional true} [:enum :nil :error]]
+   [:response-spec {:optional true} :any]
+   [:basic-auth {:optional true} [:tuple :string :string]]]
+  :effects "network; may write depending on method"
+  :notes
+  "HTTP returns a response map. Use top-level :return [:body] for the decoded records. Select credentials from configuration and pass :basic-auth [username password]; Collet encodes the UTF-8 Authorization header. A preview display limit does not restrict HTTP response size. Use :auth for managed OAuth2 and bearer/API-key/Basic authentication. Use :pagination for page, offset, cursor or next-link traversal. See HTTP pagination and polling in the action guide."
+  :example
+  {:name   :orders
+   :params {:url "https://example.test/orders?limit=20" :method :get :as :json}
+   :return [:body]}}
+ [_]
+ request)
 
 
-(defmethod action/action-fn ::poll [_] poll)
+(action/defaction action/action-fn
+                  ::poll
+                  "Poll an HTTP endpoint until a response matches a condition"
+                  {:params-schema
+                   [:map
+                    [:url [:or :string [:vector :any]]]
+                    [:poll
+                     [:map
+                      [:until [:vector :any]]
+                      [:fail-when {:optional true} [:vector :any]]
+                      [:interval-ms {:optional true} [:int {:min 1}]]
+                      [:deadline-ms {:optional true} [:int {:min 1}]]]]]
+                   :effects "network request"
+                   :notes
+                   "Uses the HTTP request options. The deadline covers all attempts and waits. Conditions read the full response map."
+                   :example
+                   {:name :wait
+                    :params
+                    {:url "https://example.test/job/1" :as :json :poll {:until [:= [:body :status] "done"]}}
+                    :return [:body]}}
+                  [_]
+                  poll)
 
 
 (defmethod action/prep ::poll

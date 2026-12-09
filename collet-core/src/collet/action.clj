@@ -32,6 +32,22 @@
   :type)
 
 
+(defmacro defaction
+  "Register an action and make its authoring contract available to the build.
+   A handler Var supplies its own metadata. A method can supply its public contract directly."
+  ([type handler]
+   `(.addMethod ^clojure.lang.MultiFn action-fn
+                ~type
+                (with-meta (fn [_#] (deref ~handler))
+                           {::handler ~handler ::namespace '~(ns-name *ns*)})))
+  ([multifn type doc catalogue args & body]
+   `(.addMethod ~(with-meta multifn {:tag 'clojure.lang.MultiFn})
+                ~type
+                (with-meta (fn ~args ~@body)
+                           {::namespace '~(ns-name *ns*)
+                            ::contract  {:doc ~doc ::catalogue '~catalogue}}))))
+
+
 (defmethod action-fn :default
   [action-spec]
   (throw (ex-info (str "Unknown action type: " (:type action-spec))

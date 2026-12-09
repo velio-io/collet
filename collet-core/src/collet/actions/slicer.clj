@@ -397,6 +397,65 @@
      apply)))
 
 
-(defmethod action/action-fn :slicer
-  [_]
-  prep-dataset)
+(action/defaction action/action-fn
+                  :slicer
+                  "Filter, select, group, join, order, or transform rows"
+                  {:tags [:filter :aggregate :sum :daily :totals :group :transform :select :sort]
+                   :params-schema
+                   [:schema
+                    {:registry
+                     {:column  [:or :keyword :string :int]
+                      :path    [:or :keyword :string :int [:vector :any]]
+                      :reducer [:enum :values :distinct :count-distinct :first-value :row-count :mean :sum]}}
+                    [:map
+                     [:sequence :any]
+                     [:cat? {:optional true} :boolean]
+                     [:parse {:optional true} :map]
+                     [:apply
+                      {:optional true}
+                      [:sequential
+                       [:or
+                        [:tuple [:= :flatten] [:map [:by [:map-of :column [:vector :any]]]]]
+                        [:tuple [:= :partition] [:map [:size [:int {:min 1}]] [:as {:optional true} :keyword]]]
+                        [:tuple
+                         [:= :group]
+                         [:map
+                          [:by :path]
+                          [:join-groups {:optional true} :boolean]
+                          [:group-col {:optional true} :column]]]
+                        [:tuple
+                         [:= :join]
+                         [:map
+                          [:with :any]
+                          [:source :path]
+                          [:target :path]
+                          [:strict {:optional true} [:map [:source-hash :path] [:target-hash :path]]]
+                          [:cat? {:optional true} :boolean]]]
+                        [:tuple
+                         [:= :fold]
+                         [:map
+                          [:by [:or :column [:sequential :column]]]
+                          [:columns
+                           {:optional true}
+                           [:map-of :column [:or :reducer [:tuple :reducer :column]]]]
+                          [:rollup {:optional true} [:or :boolean [:sequential :column]]]
+                          [:rollup-except {:optional true} :boolean]]]
+                        [:tuple [:= :filter] [:map [:by :any] [:predicate :any]]]
+                        [:tuple [:= :order] [:map [:by :path] [:comp :any]]]
+                        [:tuple
+                         [:= :select]
+                         [:map
+                          [:columns {:optional true} [:sequential :column]]
+                          [:drop-cols {:optional true} [:sequential :column]]
+                          [:rows {:optional true} [:sequential :int]]
+                          [:drop-rows {:optional true} [:sequential :int]]]]
+                        [:tuple [:= :map] [:map [:with :any] [:as-dataset? {:optional true} :boolean]]]]]]]]
+                   :effects "depends on supplied functions"
+                   :notes
+                   "Partition and join return dataset batches for batch inputs. Use :strict {:source-hash ... :target-hash ...} to validate both full inputs before consuming joined rows."
+                   :example
+                   {:name :slice :params {:sequence [{:paid true}] :apply [[:select {:columns [:paid]}]]}}
+                   :output-representation "Dataset or dataset batches; use slicer/mapper for row processing."
+                   :input-representation "Rows, a dataset, or dataset batches; callbacks receive rows."}
+                  [_]
+                  prep-dataset)

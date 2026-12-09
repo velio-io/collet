@@ -1,13 +1,13 @@
 {:collet/artifact
- {:description       "Collet workflow engine core"
-  :public-namespaces [collet.core
-                      collet.store
-                      collet.store.datalevin
-                      collet.validation]
-  :publish?          true
-  :kind              :library
-  :catalogue         "collet/catalogue/collet-core.edn"}
-
+ {:description          "Collet workflow engine core"
+  :public-namespaces    [collet.core
+                         collet.store
+                         collet.store.datalevin
+                         collet.validation]
+  :publish?             true
+  :kind                 :library
+  :catalogue            "collet/catalogue/collet-core.edn"
+  :catalogue-namespaces [collet.actions.counter collet.actions.enrich collet.actions.fold collet.actions.mapper collet.actions.slicer collet.actions.stats collet.actions.switch]}
  :paths ["src" "resources"]
 
  :deps

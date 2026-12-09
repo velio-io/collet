@@ -62,7 +62,7 @@ Run build, workspace, verification, and release commands from the repository roo
 | `bb test:integration` | Builds app/CLI outputs, then runs only integration tests in integration-bearing packages; Docker is required. |
 | `bb test` | Runs the complete unit and integration suite; Docker is intentionally required. |
 | `bb test:module <module>` | Runs one package's complete `:test` alias in its own JVM; Docker may be required. Cognitect test-runner options may follow the module. |
-| `bb workbench:prepare` | Writes the ignored source Workbench compatibility manifest; no UI/JAR builds or dependency installation. Run before startup and regenerate/restart after package-version changes. |
+| `bb workbench:prepare` | Writes generated action catalogues and the compatibility manifest under the ignored `target/workbench-knowledge/`. Run before source startup and regenerate and restart after action metadata or package versions change. |
 | `bb build [module]` | Builds one package and its dependencies, or every package, in dependency order. |
 | `bb install [module]` | Installs one publishable package and its dependencies, or all publishable packages, into the local Maven repository. |
 | `bb verify` | Builds artifacts and checks their public POM coordinates/internal dependency versions, namespace entries, executable entrypoints, CLI archive layout/modes, and Vega golden output. |
@@ -73,6 +73,13 @@ Package selectors are directory names such as `collet-core`,
 `collet-action-http`, `collet-actions`, `collet-app`, and `collet-cli`. Package-local
 `clojure -M:test` remains useful while developing one module; the table above is the
 supported repository orchestration contract.
+
+Action catalogue entries come from `action/defaction` registrations in the
+package's `:catalogue-namespaces`. Use the handler Var's docstring and Malli
+schema when they describe the public action. A registration method can provide
+its own authoring contract for prepared actions or different DSL input shapes.
+Store examples as EDN maps with the action type supplied by the generator. The
+build generates catalogue resources for the package and Workbench JARs.
 
 Always invoke the formatter through `bb fmt:check` or `bb fmt:fix`. This uses
 the pinned Clojure formatter even on macOS, where `/usr/bin/zprint` is an

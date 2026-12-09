@@ -209,7 +209,9 @@
      (let [versions {'example/pkg-a   "2.1.0"
                      'example/pkg-b   "3.2.1"
                      'example/pkg-cli "4.0.0"}
-           packages (build/load-packages {:dir root :versions versions})]
+           packages (build/load-packages {:dir      root
+                                          :versions (dissoc versions 'example/pkg-b)
+                                          :compatibility-versions {'example/pkg-b "3.2.1" 'example/external "5.0.0"}})]
        (is (= versions (into {} (map (juxt key (comp :version val))) packages)))))))
 
 
@@ -229,30 +231,37 @@
        (is (every? #(str/ends-with? (second %) (name (first %))) @calls))))))
 
 
+(defn- declared-action-types [path]
+  (let [source        (slurp (str path))
+        [_ namespace] (re-find #"(?m)^\(ns\s+([^\s()]+)" source)]
+    (map (fn [[_ dispatch]]
+           (if (str/starts-with? dispatch "::")
+             (keyword namespace (subs dispatch 2))
+             (keyword (subs dispatch 1))))
+         (re-seq #"\((?:defmethod action/(?:action-fn|prep|expand)|action/defaction(?:\s+action/(?:action-fn|prep|expand))?)\s+(::?[\w./!?+*<>=-]+)" source))))
+
+
 (deftest package-catalogues-match-action-dispatch-types
-  (let [modules    (filter #(or (= "collet-core" (str (fs/file-name %)))
-                                (str/starts-with? (str (fs/file-name %)) "collet-action-"))
-                           (map fs/parent (fs/glob "." "collet-*/deps.edn")))
-        documented (atom #{})
-        declared   (atom #{})]
-    (is (= 12 (count modules)))
-    (doseq [module modules]
-      (let [catalogue (fs/path module "resources" "collet" "catalogue" (str (fs/file-name module) ".edn"))]
-        (is (fs/exists? catalogue) (str module))
-        (doseq [descriptor (edn/read-string (slurp (str catalogue)))]
-          (let [namespace (:namespace descriptor)
-                source    (slurp (str (fs/path module "src" (str (str/replace namespace "." "/") ".clj"))))
-                types     (set (map (fn [[_ dispatch]]
-                                      (if (str/starts-with? dispatch "::")
-                                        (keyword namespace (subs dispatch 2))
-                                        (keyword (subs dispatch 1))))
-                                    (re-seq #"\(defmethod action/(?:action-fn|prep)\s+(::?[\w./!?+*<>=-]+)" source)))]
-            (swap! documented conj (:type descriptor))
-            (swap! declared into types)
-            (is (contains? types (:type descriptor)) (str (:type descriptor)))
-            (is (= (str "io.velio/" (fs/file-name module)) (:coordinate descriptor)))
-            (is (str/includes? (:example descriptor) (str (:type descriptor))))))))
-    (is (= @declared @documented))))
+  (let [modules (filter #(or (= "collet-core" (str (fs/file-name %)))
+                             (str/starts-with? (str (fs/file-name %)) "collet-action-"))
+                        (map fs/parent (fs/glob "." "collet-*/deps.edn")))
+        root    (str (fs/absolutize "."))
+        context (#'build/context {:dir root})
+        output  (fs/create-temp-dir {:prefix "collet-catalogue-test-"})]
+    (try
+      (is (= 12 (count modules)))
+      (doseq [module modules
+              :let   [directory (str (fs/file-name module))
+                      catalogue (fs/path output "collet" "catalogue" (str directory ".edn"))
+                      declared  (set (mapcat declared-action-types (fs/glob (fs/path module "src") "**.clj")))]]
+        (#'build/stage-catalogue! context directory (str output))
+        (is (fs/exists? catalogue) directory)
+        (let [entries (edn/read-string (slurp (str catalogue)))]
+          (is (= declared (set (map :type entries))) directory)
+          (doseq [descriptor entries]
+            (is (= (str "io.velio/" directory) (:coordinate descriptor)))
+            (is (= (:type descriptor) (:type (edn/read-string (:example descriptor))))))))
+      (finally (fs/delete-tree output)))))
 
 
 (deftest compatibility-manifest-uses-independent-package-versions
@@ -265,7 +274,7 @@
                           (build/compatibility-manifest packages {} app ["collet-action-http"])))))
 
 
-(deftest source-workbench-preparation-only-writes-its-version-manifest
+(deftest source-workbench-preparation-does-not-build-packages
   (with-workspace
    (fn [root]
      (let [app-root (fs/path root "collet-app")
@@ -276,11 +285,14 @@
                      'io.velio/collet-core        {:version "2.3.4"}
                      'io.velio/collet-action-http {:version "3.4.5"}}]
        (write-edn! (fs/path app-root index) {:catalogues ["collet-core" "collet-action-http"]})
-       (with-redefs-fn {(ns-resolve 'collet.build 'build-package!) (fn [& _] (throw (ex-info "Must not build" {})))}
+       (with-redefs-fn {#'build/build-package!   (fn [& _] (throw (ex-info "Must not build" {})))
+                        #'build/stage-catalogue! (fn [_ module class-dir]
+                                                   (write-edn! (fs/path class-dir (str module ".edn")) []))}
          (fn []
            (let [result   (build/prepare-workbench {:dir root :packages packages})
                  manifest (edn/read-string (slurp (:manifest result)))]
              (is (= (str (fs/path root "target/workbench-knowledge/collet/knowledge/compatibility.edn")) (:manifest result)))
              (is (= {:version "1.2.3" :distribution "source"} (:build manifest)))
              (is (= {"io.velio/collet-core" {:version "2.3.4"} "io.velio/collet-action-http" {:version "3.4.5"}} (:packages manifest)))
+             (is (fs/exists? (fs/path root "target/workbench-knowledge/collet-action-http.edn")))
              (is (not (fs/exists? (fs/path app-root "target")))))))))))

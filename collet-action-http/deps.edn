@@ -1,11 +1,11 @@
 {:collet/artifact
- {:description       "HTTP actions for Collet"
-  :public-namespaces [collet.actions.http]
-  :publish?          true
-  :kind              :library
-  :catalogue         "collet/catalogue/collet-action-http.edn"}
-
- :paths ["src" "resources"]
+ {:description          "HTTP actions for Collet"
+  :public-namespaces    [collet.actions.http]
+  :publish?             true
+  :kind                 :library
+  :catalogue            "collet/catalogue/collet-action-http.edn"
+  :catalogue-namespaces [collet.actions.http]}
+ :paths ["src"]
  :deps {org.clojure/clojure   {:mvn/version "1.12.6"}
         io.velio/collet-core  {:local/root "../collet-core"}
         hato/hato             {:mvn/version "1.0.0"}

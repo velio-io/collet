@@ -30,10 +30,10 @@
 
 (defn load-packages
   "Resolve Kmono versions, optionally applying changes or explicit versions."
-  [{:keys [dir versions changes?] :as opts}]
+  [{:keys [dir versions compatibility-versions changes?] :as opts}]
   (let [{:keys [root packages]} (kmono.workspace/resolve-workspace-context! dir)]
     (if (contains? opts :versions)
-      (do
+      (let [versions (merge (select-keys compatibility-versions (keys packages)) versions)]
         (when-not (and (= (set (keys packages)) (set (keys versions)))
                        (every? #(and (string? %) (not (str/blank? %)))
                                (vals versions)))
@@ -173,10 +173,38 @@
                      catalogues)}))
 
 
-(defn- prepare! [{:keys [root project packages compatibility-versions]} package]
+(defn- stage-generated-catalogue! [{:keys [root project]} package destination]
+  (let [{:keys [catalogue-namespaces]} (artifact package)
+        directory (:absolute-path package)
+        alias {:aliases {:catalogue-builder {:extra-paths [(str (io/file root "build/src"))]
+                                             :jvm-opts    (:jvm-opts project)}}}
+        {:keys [exit out err]}
+        (shell/sh "clojure"
+                  "-Sdeps" (pr-str alias)
+                  "-X:catalogue-builder" "collet.catalogue/generate"
+                  ":coordinate" (pr-str (:fqn package))
+                  ":namespaces" (pr-str catalogue-namespaces)
+                  ":destination" (pr-str (.getAbsolutePath (io/file destination)))
+                  :dir directory)]
+    (when-not (zero? exit)
+      (fail! (str "Action catalogue generation failed for " (:fqn package) "\n" err)
+             {:package (:fqn package) :out out :err err}))))
+
+
+(defn- stage-catalogue! [{:keys [packages] :as context} module class-dir]
+  (let [package (get packages (symbol "io.velio" module))
+        {:keys [catalogue catalogue-namespaces]} (artifact package)]
+    (when-not (and catalogue (seq catalogue-namespaces))
+      (fail! "Package is missing its catalogue configuration" {:module module}))
+    (stage-generated-catalogue! context package (io/file class-dir catalogue))))
+
+
+(defn- prepare! [{:keys [root project packages compatibility-versions] :as context} package]
   (b/delete {:path "target"})
   (when (seq (paths package))
     (b/copy-dir {:src-dirs (paths package) :target-dir "target/classes"}))
+  (when (:catalogue-namespaces (artifact package))
+    (stage-generated-catalogue! context package (io/file (output "target/classes") (:catalogue (artifact package)))))
   (when-let [index (get-in (artifact package) [:knowledge :index])]
     (let [{:keys [docs catalogues]} (edn/read-string (slurp (output index)))]
       (doseq [{:keys [id path]} docs]
@@ -184,8 +212,7 @@
           (io/make-parents destination)
           (io/copy (io/file root path) destination)))
       (doseq [module catalogues]
-        (b/copy-dir {:src-dirs   [(str (io/file root module "resources/collet/catalogue"))]
-                     :target-dir "target/classes/collet/catalogue"}))
+        (stage-catalogue! context module (output "target/classes")))
       (let [path (io/file (output "target/classes") (get-in (artifact package) [:knowledge :compatibility]))]
         (io/make-parents path)
         (spit path (pr-str (compatibility-manifest packages compatibility-versions package catalogues))))))
@@ -269,10 +296,16 @@
 
 
 (defn- build-package! [context package _opts]
-  (case (:kind (artifact package))
-    :library (build-jar! context package)
-    :uberjar (build-uberjar! context package)
-    :distribution (build-distribution! context package)))
+  (try
+    (case (:kind (artifact package))
+      :library (build-jar! context package)
+      :uberjar (build-uberjar! context package)
+      :distribution (build-distribution! context package))
+    (finally
+     (doseq [owner (if (:knowledge (artifact package)) (vals (:packages context)) [package])
+             :let  [{:keys [catalogue catalogue-namespaces]} (artifact owner)]
+             :when catalogue-namespaces]
+       (b/delete {:path (str "target/classes/" catalogue)})))))
 
 
 (defn- context [{:keys [dir packages] :as opts}]
@@ -284,14 +317,17 @@
 
 
 (defn prepare-workbench
-  "Prepare source Workbench dependency metadata without building or installing packages."
+  "Prepare source Workbench catalogues and dependency metadata without packaging them."
   [opts]
-  (let [{:keys [root packages compatibility-versions]} (context opts)
-        app      (or (get packages 'io.velio/collet-app)
-                     (fail! "Workbench package is missing" {}))
-        index    (edn/read-string (slurp (io/file (:absolute-path app) (get-in (artifact app) [:knowledge :index]))))
-        manifest (assoc-in (compatibility-manifest packages compatibility-versions app (:catalogues index)) [:build :distribution] "source")
-        path     (io/file root "target/workbench-knowledge/collet/knowledge/compatibility.edn")]
+  (let [{:keys [root packages compatibility-versions] :as context} (context opts)
+        app       (or (get packages 'io.velio/collet-app)
+                      (fail! "Workbench package is missing" {}))
+        index     (edn/read-string (slurp (io/file (:absolute-path app) (get-in (artifact app) [:knowledge :index]))))
+        manifest  (assoc-in (compatibility-manifest packages compatibility-versions app (:catalogues index)) [:build :distribution] "source")
+        class-dir (io/file root "target/workbench-knowledge")
+        path      (io/file class-dir "collet/knowledge/compatibility.edn")]
+    (doseq [module (:catalogues index)]
+      (stage-catalogue! context module class-dir))
     (io/make-parents path)
     (spit path (pr-str manifest))
     {:manifest (str path) :build (:build manifest) :packages (:packages manifest)}))

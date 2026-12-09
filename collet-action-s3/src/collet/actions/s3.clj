@@ -168,9 +168,42 @@
       (finally (Files/deleteIfExists staging)))))
 
 
-(defmethod action/action-fn ::sink
-  [_]
-  upload-file)
+(action/defaction
+ action/action-fn
+ ::sink
+ "Upload records or a binary file to S3-compatible storage, including R2"
+ {:params-schema
+  [:map
+   [:aws-creds
+    [:map
+     [:aws-region :string]
+     [:aws-key :string]
+     [:aws-secret :string]
+     [:endpoint-override
+      {:optional true}
+      [:map [:protocol [:enum :http :https]] [:hostname :string] [:port :int]]]]]
+   [:bucket :string]
+   [:file-name :string]
+   [:input :any]
+   [:format {:optional true} :keyword]
+   [:cat? {:optional true} :boolean]
+   [:csv-header? {:optional true} :boolean]
+   [:encoding {:optional true} :string]]
+  :result-schema [:map [:bucket :string] [:key :string] [:etag {:optional true} :string]]
+  :effects "network and object storage write"
+  :notes
+  "Select credentials from configuration. :aws-creds may include :endpoint-override {:protocol :https :hostname \"ACCOUNT_ID.r2.cloudflarestorage.com\" :port 443}. With an explicit endpoint, region \"auto\" uses R2's accepted \"us-east-1\" alias for SDK endpoint lookup and signing. :input accepts records, a local binary file path, or an input stream; omit :format for an existing file. Returns :bucket, :key and optional :etag from PutObject or completed multipart upload. Preserve :etag as an opaque value, including quotes; it is not necessarily an MD5 checksum. Supports :text, :bytes and :edn through the local serializer. Upload staging uses unique temporary paths and is cleaned up on success or failure."
+  :example
+  {:name :upload
+   :selectors {creds [:config :aws]}
+   :params
+   {:aws-creds creds
+    :bucket    "reports"
+    :file-name "totals.json"
+    :input     [{:total 10}]
+    :format    :json}}}
+ [_]
+ upload-file)
 
 
 (defn- with-client [credentials f]
@@ -315,22 +348,238 @@
                  {:bucket bucket :key key})))
 
 
-(defmethod action/action-fn ::list [_] list-objects)
+(action/defaction
+ action/action-fn
+ ::list
+ "List S3/R2 object metadata as a dataset"
+ {:params-schema
+  [:map
+   [:aws-creds
+    [:map
+     [:aws-region :string]
+     [:aws-key :string]
+     [:aws-secret :string]
+     [:endpoint-override
+      {:optional true}
+      [:map [:protocol [:enum :http :https]] [:hostname :string] [:port :int]]]]]
+   [:bucket :string]
+   [:prefix {:optional true} :string]
+   [:glob {:optional true} :string]
+   [:extensions {:optional true} [:sequential :string]]
+   [:min-size {:optional true} [:int {:min 0}]]
+   [:max-size {:optional true} [:int {:min 0}]]
+   [:modified-after {:optional true} :string]
+   [:modified-before {:optional true} :string]
+   [:page-size {:optional true} [:int {:min 1}]]
+   [:limit {:optional true} [:int {:min 0}]]]
+  :result-schema :any
+  :effects "network read"
+  :notes
+  "Uses ListObjectsV2 and follows all continuation tokens. :page-size is 1..1000 (default 1000); :limit applies after filtering. Prefix is sent to S3; other filters run locally on listing metadata, with no HeadObject calls. Returns :file-name, :path, :bucket, :key, :size-bytes, :modified-at and opaque :etag columns, including for empty results."
+  :example
+  {:name :list
+   :params
+   {:aws-creds
+    {:aws-region "us-east-1" :aws-key "EXAMPLE_KEY" :aws-secret "EXAMPLE_SECRET"}
+    :bucket "reports"
+    :prefix "daily/"}}}
+ [_]
+ list-objects)
 
 
-(defmethod action/action-fn ::read [_] read-object)
+(action/defaction
+ action/action-fn
+ ::read
+ "Read S3/R2 content into memory, a dataset, a local copy, or a stream"
+ {:params-schema
+  [:map
+   [:aws-creds
+    [:map
+     [:aws-region :string]
+     [:aws-key :string]
+     [:aws-secret :string]
+     [:endpoint-override
+      {:optional true}
+      [:map [:protocol [:enum :http :https]] [:hostname :string] [:port :int]]]]]
+   [:bucket :string]
+   [:key :string]
+   [:as {:optional true} [:enum :memory :dataset :file :stream]]
+   [:format {:optional true} [:enum :bytes :text :json :edn :csv]]
+   [:encoding {:optional true} :string]
+   [:keywordize {:optional true} :boolean]
+   [:csv-header? {:optional true} :boolean]
+   [:max-bytes {:optional true} [:int {:min 0}]]
+   [:destination {:optional true} :string]
+   [:overwrite? {:optional true} :boolean]]
+  :result-schema :any
+  :effects "network read; :as :file also writes locally"
+  :notes
+  "Same :as and :format options as file/read. Default :memory returns bytes. :file requires :destination. The caller closes :stream, releasing both response body and client; consume streams within the same task. Materialized reads support :max-bytes."
+  :example
+  {:name :read
+   :params
+   {:aws-creds
+    {:aws-region "us-east-1" :aws-key "EXAMPLE_KEY" :aws-secret "EXAMPLE_SECRET"}
+    :bucket "reports"
+    :key "daily.csv"}}}
+ [_]
+ read-object)
 
 
-(defmethod action/action-fn ::stat [_] stat-object)
+(action/defaction action/action-fn
+                  ::stat
+                  "Inspect S3/R2 object metadata"
+                  {:params-schema
+                   [:map
+                    [:aws-creds
+                     [:map
+                      [:aws-region :string]
+                      [:aws-key :string]
+                      [:aws-secret :string]
+                      [:endpoint-override
+                       {:optional true}
+                       [:map [:protocol [:enum :http :https]] [:hostname :string] [:port :int]]]]]
+                    [:bucket :string]
+                    [:key :string]]
+                   :result-schema :map
+                   :effects "network read"
+                   :notes
+                   "Uses HeadObject. Includes listing fields plus available :content-type and :metadata. Missing objects fail; ETags are opaque."
+                   :example
+                   {:name :stat
+                    :params
+                    {:aws-creds
+                     {:aws-region "us-east-1" :aws-key "EXAMPLE_KEY" :aws-secret "EXAMPLE_SECRET"}
+                     :bucket "reports"
+                     :key "daily.csv"}}}
+                  [_]
+                  stat-object)
 
 
-(defmethod action/action-fn ::exists? [_] exists-object?)
+(action/defaction action/action-fn
+                  ::exists?
+                  "Check whether an S3/R2 object exists"
+                  {:params-schema
+                   [:map
+                    [:aws-creds
+                     [:map
+                      [:aws-region :string]
+                      [:aws-key :string]
+                      [:aws-secret :string]
+                      [:endpoint-override
+                       {:optional true}
+                       [:map [:protocol [:enum :http :https]] [:hostname :string] [:port :int]]]]]
+                    [:bucket :string]
+                    [:key :string]]
+                   :result-schema :boolean
+                   :effects "network read"
+                   :notes
+                   "Only a not-found response becomes false; permission and transport failures propagate."
+                   :example
+                   {:name :exists?
+                    :params
+                    {:aws-creds
+                     {:aws-region "us-east-1" :aws-key "EXAMPLE_KEY" :aws-secret "EXAMPLE_SECRET"}
+                     :bucket "reports"
+                     :key "daily.csv"}}}
+                  [_]
+                  exists-object?)
 
 
-(defmethod action/action-fn ::copy [_] copy-object)
+(action/defaction
+ action/action-fn
+ ::copy
+ "Copy an S3/R2 object on the server"
+ {:params-schema
+  [:map
+   [:aws-creds
+    [:map
+     [:aws-region :string]
+     [:aws-key :string]
+     [:aws-secret :string]
+     [:endpoint-override
+      {:optional true}
+      [:map [:protocol [:enum :http :https]] [:hostname :string] [:port :int]]]]]
+   [:bucket :string]
+   [:key :string]
+   [:destination-bucket {:optional true} :string]
+   [:destination-key :string]
+   [:overwrite? {:optional true} :boolean]]
+  :result-schema [:map [:bucket :string] [:key :string] [:etag {:optional true} :string]]
+  :effects "object storage write"
+  :notes
+  "Destination bucket defaults to the source bucket. Copies up to 5 GB, pinned to the source ETag. Rejects an existing destination unless :overwrite? true; this check is best effort under concurrent writes."
+  :example
+  {:name :copy
+   :params
+   {:aws-creds
+    {:aws-region "us-east-1" :aws-key "EXAMPLE_KEY" :aws-secret "EXAMPLE_SECRET"}
+    :bucket "reports"
+    :key "daily.csv"
+    :destination-key "archive/daily.csv"}}}
+ [_]
+ copy-object)
 
 
-(defmethod action/action-fn ::move [_] move-object)
+(action/defaction action/action-fn
+                  ::move
+                  "Copy an S3/R2 object and then delete its source"
+                  {:params-schema
+                   [:map
+                    [:aws-creds
+                     [:map
+                      [:aws-region :string]
+                      [:aws-key :string]
+                      [:aws-secret :string]
+                      [:endpoint-override
+                       {:optional true}
+                       [:map [:protocol [:enum :http :https]] [:hostname :string] [:port :int]]]]]
+                    [:bucket :string]
+                    [:key :string]
+                    [:destination-bucket {:optional true} :string]
+                    [:destination-key :string]
+                    [:overwrite? {:optional true} :boolean]]
+                   :result-schema [:map [:bucket :string] [:key :string] [:etag {:optional true} :string]]
+                   :effects "object storage write and delete"
+                   :notes
+                   "Uses the same limits as copy. Move is not atomic. A copy failure leaves the source; a deletion failure reports :copied, :source and :source-retained in exception data."
+                   :example
+                   {:name :move
+                    :params
+                    {:aws-creds
+                     {:aws-region "us-east-1" :aws-key "EXAMPLE_KEY" :aws-secret "EXAMPLE_SECRET"}
+                     :bucket "reports"
+                     :key "daily.csv"
+                     :destination-key "archive/daily.csv"}}}
+                  [_]
+                  move-object)
 
 
-(defmethod action/action-fn ::delete [_] delete-object)
+(action/defaction action/action-fn
+                  ::delete
+                  "Delete one S3/R2 object"
+                  {:params-schema
+                   [:map
+                    [:aws-creds
+                     [:map
+                      [:aws-region :string]
+                      [:aws-key :string]
+                      [:aws-secret :string]
+                      [:endpoint-override
+                       {:optional true}
+                       [:map [:protocol [:enum :http :https]] [:hostname :string] [:port :int]]]]]
+                    [:bucket :string]
+                    [:key :string]]
+                   :result-schema [:map [:bucket :string] [:key :string]]
+                   :effects "object storage delete"
+                   :notes
+                   "Deletes the exact key, not a prefix. Returns a receipt; deleting a missing key is idempotent."
+                   :example
+                   {:name :delete
+                    :params
+                    {:aws-creds
+                     {:aws-region "us-east-1" :aws-key "EXAMPLE_KEY" :aws-secret "EXAMPLE_SECRET"}
+                     :bucket "reports"
+                     :key "daily.csv"}}}
+                  [_]
+                  delete-object)

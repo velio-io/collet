@@ -9,9 +9,11 @@
             [malli.core :as m]))
 
 
-(defn- resource-or-source [resource source]
+(defn- resource-or-source [resource & sources]
   (or (io/resource resource)
-      (some #(let [file (io/file % source)] (when (.isFile file) file)) ["." ".."])))
+      (some (fn [source]
+              (some #(let [file (io/file % source)] (when (.isFile file) file)) ["." ".."]))
+            sources)))
 
 
 (defn- compatibility []
@@ -51,8 +53,10 @@
   (delay
    (let [index         (edn/read-string (slurp (io/resource "collet/knowledge/index.edn")))
          actions       (vec (mapcat (fn [package]
-                                      (when-let [resource (resource-or-source (str "collet/catalogue/" package ".edn")
-                                                                              (str package "/resources/collet/catalogue/" package ".edn"))]
+                                      (let [path     (str "collet/catalogue/" package ".edn")
+                                            resource (or (resource-or-source path (str "target/workbench-knowledge/" path))
+                                                         (throw (ex-info "Missing action catalogue. Run bb workbench:prepare before starting from source."
+                                                                         {:package package})))]
                                         (edn/read-string (slurp resource))))
                              (:catalogues index)))
          docs          (into {}

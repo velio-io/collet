@@ -58,9 +58,21 @@
       (conj data (conjoin item in with)))))
 
 
-(defmethod action/action-fn :fold
-  [_]
-  fold)
+(action/defaction action/action-fn
+                  :fold
+                  "Collect an item into accumulated state"
+                  {:params-schema
+                   [:map
+                    [:item :any]
+                    [:into {:optional true} :any]
+                    [:op {:optional true} [:enum :concat]]
+                    [:in {:optional true} [:vector :any]]
+                    [:with {:optional true} :any]]
+                   :effects "pure"
+                   :notes ""
+                   :example {:name :collect :selectors {item [:state :map :current]} :params {:item item}}}
+                  [_]
+                  fold)
 
 
 (defmethod action/prep :fold

@@ -68,6 +68,19 @@
    case))
 
 
-(defmethod action/action-fn :switch
-  [action-spec]
-  (partial switch-action (select-keys action-spec [:selectors :case])))
+(action/defaction action/action-fn
+                  :switch
+                  "Run the actions of the first matching condition"
+                  {:params-schema
+                   [:map
+                    [:selectors {:optional true} :map]
+                    [:case [:vector [:map [:condition :any] [:actions [:vector :map]]]]]]
+                   :effects "depends on nested actions"
+                   :notes ""
+                   :example
+                   {:name :route
+                    :params
+                    {:case
+                     [{:condition :default :actions [{:name :value :type :clj/identity :params [1]}]}]}}}
+                  [action-spec]
+                  (partial switch-action (select-keys action-spec [:selectors :case])))

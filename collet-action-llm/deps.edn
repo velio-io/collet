@@ -1,12 +1,12 @@
 {:collet/artifact
- {:description       "LLM actions for Collet"
-  :public-namespaces [collet.actions.llm]
-  :publish?          true
-  :release-blocker   "Publish the reviewed SDK lifecycle fix and replace 0.6.4-collet.1-SNAPSHOT with its Maven release."
-  :kind              :library
-  :catalogue         "collet/catalogue/collet-action-llm.edn"}
-
- :paths ["src" "resources"]
+ {:description          "LLM actions for Collet"
+  :public-namespaces    [collet.actions.llm]
+  :publish?             true
+  :release-blocker      "Publish the reviewed SDK lifecycle fix and replace 0.6.4-collet.1-SNAPSHOT with its Maven release."
+  :kind                 :library
+  :catalogue            "collet/catalogue/collet-action-llm.edn"
+  :catalogue-namespaces [collet.actions.llm]}
+ :paths ["src"]
  :deps {org.clojure/clojure                 {:mvn/version "1.12.6"}
         io.velio/collet-core                {:local/root "../collet-core"}
         com.cnuernber/charred               {:mvn/version "1.043"}

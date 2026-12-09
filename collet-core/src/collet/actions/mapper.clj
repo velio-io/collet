@@ -52,9 +52,16 @@
       {::remaining tail})))
 
 
-(defmethod action/action-fn :mapper
-  [_]
-  map-sequence)
+(action/defaction action/action-fn
+                  :mapper
+                  "Iterate over a sequence, exposing the current item"
+                  {:params-schema [:map [:sequence :any] [:cat? {:optional true} :boolean]]
+                   :effects "pure"
+                   :notes
+                   "Advances one row with one-row lookahead. File-backed batch inputs supply an exact total only when metadata contains it."
+                   :example {:name :mapper :selectors {rows [:inputs :load]} :params {:sequence rows}}}
+                  [_]
+                  map-sequence)
 
 
 (defmethod action/prep :mapper

@@ -1,7 +1,6 @@
 (ns collet.actions.llm.client
   "Collet's synchronous, provider-neutral LLM boundary."
   (:require [charred.api :as json]
-            [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.set :as set]
             [clojure.string :as str]
@@ -52,17 +51,123 @@
   (throw (ex-info message {:code code :collet/redact-params true})))
 
 
-(def ^:private valid-request?
-  (delay
-   ;; Workbench can bundle a catalogue from before this action was available.
-   (let [resources (enumeration-seq (.getResources (clojure.lang.RT/baseLoader) "collet/catalogue/collet-action-llm.edn"))
-         schema    (some (fn [resource]
-                           (some #(when (= :collet.actions.llm/request (:type %)) (:params-schema %))
-                                 (edn/read-string (slurp resource))))
-                         resources)]
-     (when-not schema
-       (fail! :llm/schema-missing "The LLM request schema is missing from the action package."))
-     (m/validator schema))))
+(def request-params-spec
+  "Public input contract for a synchronous LLM operation."
+  '[:and
+    [:map
+     [:provider :keyword]
+     [:model [:string {:min 1}]]
+     [:connection
+      {:optional true}
+      [:map
+       {:closed true}
+       [:api-key {:optional true} :string]
+       [:auth-token {:optional true} :string]
+       [:base-url {:optional true} :string]
+       [:headers {:optional true} :map]
+       [:timeout-ms {:optional true} [:int {:min 1}]]
+       [:connect-timeout-ms {:optional true} [:int {:min 1}]]]]
+     [:retry
+      {:optional true}
+      [:map
+       {:closed true}
+       [:max-attempts {:optional true} [:int {:min 1}]]
+       [:budget-ms {:optional true} [:int {:min 1}]]
+       [:base-delay-ms {:optional true} [:int {:min 0}]]
+       [:max-delay-ms {:optional true} [:int {:min 0}]]
+       [:jitter-ratio
+        {:optional true}
+        [:or [:int {:min 0 :max 1}] [:double {:min 0 :max 1}]]]]]
+     [:provider-options {:optional true} :map]
+     [:raw? {:optional true} :boolean]
+     [:max-media-bytes {:optional true} [:int {:min 1}]]]
+    [:multi
+     {:dispatch :operation}
+     [:chat
+      [:map
+       [:operation [:= :chat]]
+       [:messages
+        [:vector
+         {:min 1}
+         [:map
+          [:role [:enum :system :developer :user :assistant :tool]]
+          [:content {:optional true} [:or :string [:vector :map]]]
+          [:tool-calls {:optional true} [:vector :map]]
+          [:tool-call-id {:optional true} :string]
+          [:name {:optional true} :string]
+          [:provider-data {:optional true} :map]]]]
+       [:tools {:optional true} [:vector :map]]
+       [:tool-choice {:optional true} :any]
+       [:temperature {:optional true} number?]
+       [:top-p {:optional true} number?]
+       [:max-tokens {:optional true} [:int {:min 1}]]
+       [:stop {:optional true} [:or :string [:vector :string]]]
+       [:response-format
+        {:optional true}
+        [:map
+         [:type [:enum :malli :json-schema]]
+         [:schema :any]
+         [:name {:optional true} :string]]]
+       [:reasoning {:optional true} :map]
+       [:cache {:optional true} :map]
+       [:metadata {:optional true} :map]]]
+     [:decide
+      [:map
+       [:operation [:= :decide]]
+       [:input [:or :string :map [:vector :any]]]
+       [:questions [:map-of {:min 1} [:or :keyword :string] :map]]
+       [:images {:optional true} [:map-of [:or :keyword :string] :map]]]]
+     [:embed
+      [:map
+       [:operation [:= :embed]]
+       [:input [:or :string [:vector {:min 1} :string]]]
+       [:dimensions {:optional true} [:int {:min 1}]]
+       [:encoding-format {:optional true} [:enum :float :base64]]
+       [:user {:optional true} :string]]]
+     [:moderate
+      [:map
+       [:operation [:= :moderate]]
+       [:input [:or :string [:vector {:min 1} [:or :string :map]]]]]]
+     [:rerank
+      [:map
+       [:operation [:= :rerank]]
+       [:input :string]
+       [:documents [:vector {:min 1} :string]]
+       [:top-n {:optional true} [:int {:min 1}]]
+       [:return-documents {:optional true} :boolean]]]
+     [:generate-image
+      [:map
+       [:operation [:= :generate-image]]
+       [:input :string]
+       [:n {:optional true} [:int {:min 1}]]
+       [:size {:optional true} :string]
+       [:quality {:optional true} :keyword]
+       [:style {:optional true} :keyword]
+       [:response-format {:optional true} [:enum :url :b64_json]]
+       [:user {:optional true} :string]]]
+     [:transcribe
+      [:map
+       [:operation [:= :transcribe]]
+       [:file :any]
+       [:filename {:optional true} :string]
+       [:language {:optional true} :string]
+       [:prompt {:optional true} :string]
+       [:temperature {:optional true} number?]
+       [:response-format
+        {:optional true}
+        [:enum :json :text :srt :verbose_json :vtt :diarized_json]]
+       [:timestamp-granularities {:optional true} [:set [:enum :segment :word]]]]]
+     [:speak
+      [:map
+       [:operation [:= :speak]]
+       [:input :string]
+       [:voice {:optional true} [:or :string :map]]
+       [:format {:optional true} [:enum :mp3 :opus :aac :flac :wav :pcm]]
+       [:speed {:optional true} number?]
+       [:instructions {:optional true} :string]]]]])
+
+
+(def ^:private valid-request? (delay (m/validator request-params-spec)))
 
 
 (defn- qualify [prefix value]

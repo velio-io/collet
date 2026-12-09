@@ -82,22 +82,20 @@
    [:format {:optional true} :keyword]
    [:csv-header? {:optional true :default false} :boolean]
    [:encoding {:optional true} :string]
-   [:request-options {:optional true} map?]])
+   [:request-options {:optional true} :map]])
 
 
 (defn write-into-file
-  "Writes the input to a file.
-   The input data should be a collection of maps or a collection of sequential items.
-   Options:
-   :input       - the data to write or the actual file (input stream or file path)
-   :format      - the format of the file (makes sense only if you're writing data into :json or :csv)
-   :file-name   - the name of the file
-   :encoding    - text encoding (default UTF-8); existing files are overwritten
-   :csv-header? - if true, the CSV file will have a header row"
+  "Write input to a local file and return its filename and path."
   {:malli/schema [:=> [:cat file-params-spec]
                   [:map
                    [:file-name :string]
-                   [:path :string]]]}
+                   [:path :string]]]
+   ::action/catalogue
+   {:effects "filesystem write, plus network read for URL inputs"
+    :notes
+    "Supports CSV/JSON datasets, explicit :text, :bytes (byte array), :edn, existing paths, input streams, and URL downloads. Explicit :text writes literal text. UTF-8 is the default encoding. Existing files are overwritten. Input streams are closed."
+    :example {:name :write :params {:input [{:total 10}] :file-name "totals.json" :format :json}}}}
   [{:keys [input format file-name folder csv-header? cat? request-options encoding]
     :or   {csv-header? false cat? false request-options {}}}]
   (let [file (if (some? folder)
@@ -161,9 +159,7 @@
      :path      (.getAbsolutePath file)}))
 
 
-(defmethod action/action-fn ::sink
-  [_]
-  write-into-file)
+(action/defaction ::sink #'write-into-file)
 
 
 (def ^:private no-links (into-array LinkOption [LinkOption/NOFOLLOW_LINKS]))
@@ -259,7 +255,26 @@
             (throw (ex-info "Unknown file read mode." {:as as}))))))))
 
 
-(defn read-file [{:keys [path input] :as options}]
+(defn read-file
+  "Read a local file into memory, a dataset, a local copy, or a raw stream."
+  {::action/catalogue
+   {:params-schema [:map
+                    [:path {:optional true} :string]
+                    [:input {:optional true} :any]
+                    [:as {:optional true :default :memory} [:enum :memory :dataset :file :stream]]
+                    [:format {:optional true} [:enum :bytes :text :json :edn :csv]]
+                    [:encoding {:optional true :default "UTF-8"} :string]
+                    [:keywordize {:optional true :default true} :boolean]
+                    [:csv-header? {:optional true :default true} :boolean]
+                    [:max-bytes {:optional true} [:int {:min 0}]]
+                    [:destination {:optional true} :string]
+                    [:overwrite? {:optional true} :boolean]]
+    :result-schema :any
+    :effects "filesystem read, plus a write in :file mode"
+    :notes
+    "Supply :path or :input. Memory mode defaults to bytes. Dataset mode defaults to CSV with a header. JSON and EDN dataset input must contain records. Use :max-bytes for materialized reads and local copies. File mode requires :destination and rejects overwrite by default. Stream mode transfers ownership to the caller. Consume that stream within the task."
+    :example {:name :read :params {:path "./input.csv" :as :dataset}}}}
+  [{:keys [path input] :as options}]
   (read-content (io/input-stream (if (contains? options :input) input path)) options))
 
 
@@ -299,10 +314,33 @@
   (.decode (Base64/getDecoder) ^String input))
 
 
-(defmethod action/action-fn ::inspect-image [_] inspect-image)
+(action/defaction action/action-fn
+                  ::inspect-image
+                  "Read and validate a PNG or JPEG and describe its original bytes"
+                  {:params-schema
+                   [:map
+                    [:input {:optional true} :any]
+                    [:path {:optional true} :string]
+                    [:max-bytes {:optional true} [:int {:min 1}]]
+                    [:max-pixels {:optional true} [:int {:min 1}]]
+                    [:base64? {:optional true} :boolean]]
+                   :effects "reads input path or stream"
+                   :notes
+                   "Accepts a path, byte array or owned input stream. Returns detected format, MIME type, dimensions, size and SHA-256. Set :base64? to also encode the original bytes."
+                   :example {:name :image :params {:path "./sample.jpg" :max-bytes 3000000}}}
+                  [_]
+                  inspect-image)
 
 
-(defmethod action/action-fn ::decode-base64 [_] decode-base64)
+(action/defaction action/action-fn
+                  ::decode-base64
+                  "Decode base64 text into original bytes"
+                  {:params-schema [:map [:input :string]]
+                   :effects       "pure"
+                   :notes         "Returns a byte array. Pass :format :bytes to file or S3 sinks."
+                   :example       {:name :bytes :params {:input "aGk="}}}
+                  [_]
+                  decode-base64)
 
 
 (defn stat-file [{:keys [path]}]
@@ -520,46 +558,224 @@
     (stream-to-file input (assoc options :max-bytes max-bytes))))
 
 
-(defmethod action/action-fn ::read [_] read-file)
+(action/defaction ::read #'read-file)
 
 
-(defmethod action/action-fn ::list [_] list-files)
+(action/defaction
+ action/action-fn
+ ::list
+ "List local file metadata as a dataset"
+ {:params-schema
+  [:map
+   [:path :string]
+   [:recursive? {:optional true} :boolean]
+   [:prefix {:optional true} :string]
+   [:glob {:optional true} :string]
+   [:extensions {:optional true} [:sequential :string]]
+   [:min-size {:optional true} [:int {:min 0}]]
+   [:max-size {:optional true} [:int {:min 0}]]
+   [:modified-after {:optional true} :string]
+   [:modified-before {:optional true} :string]
+   [:page-size {:optional true} [:int {:min 1}]]
+   [:limit {:optional true} [:int {:min 0}]]]
+  :result-schema :any
+  :effects "filesystem read"
+  :notes
+  "All matching files are returned in path order; :limit applies after filters. :page-size is accepted for interface compatibility; local traversal has no storage pages. Symlinks are excluded. Empty listings preserve columns."
+  :example {:name :list :params {:path "./inbox" :extensions ["csv"]}}}
+ [_]
+ list-files)
 
 
-(defmethod action/action-fn ::stat [_] stat-file)
+(action/defaction action/action-fn
+                  ::stat
+                  "Inspect local file metadata without following symlinks"
+                  {:params-schema [:map [:path :string]]
+                   :result-schema :map
+                   :effects "filesystem read"
+                   :notes
+                   "Returns :file-name, :path, :size-bytes, :modified-at (ISO UTC), and :type (:file, :directory, or :symlink). Missing paths fail."
+                   :example {:name :stat :params {:path "./input.csv"}}}
+                  [_]
+                  stat-file)
 
 
-(defmethod action/action-fn ::exists? [_] exists-file?)
+(action/defaction action/action-fn
+                  ::exists?
+                  "Check whether a local path exists"
+                  {:params-schema [:map [:path :string]]
+                   :result-schema :boolean
+                   :effects       "filesystem read"
+                   :notes         "Checks the path itself, including a dangling symlink."
+                   :example       {:name :exists? :params {:path "./input.csv"}}}
+                  [_]
+                  exists-file?)
 
 
-(defmethod action/action-fn ::mkdir [_] mkdir)
+(action/defaction action/action-fn
+                  ::mkdir
+                  "Create a local directory and its parents"
+                  {:params-schema [:map [:path :string]]
+                   :result-schema [:map [:file-name :string] [:path :string]]
+                   :effects       "filesystem write"
+                   :notes         "An existing directory succeeds."
+                   :example       {:name :mkdir :params {:path "./reports"}}}
+                  [_]
+                  mkdir)
 
 
-(defmethod action/action-fn ::temp-file [_] temp-file)
+(action/defaction action/action-fn
+                  ::temp-file
+                  "Create a unique temporary file"
+                  {:params-schema
+                   [:map
+                    [:folder {:optional true} :string]
+                    [:prefix {:optional true} :string]
+                    [:suffix {:optional true} :string]]
+                   :result-schema [:map [:file-name :string] [:path :string]]
+                   :effects "filesystem write"
+                   :notes
+                   "Uses the system temporary directory unless :folder is supplied. The caller removes the file."
+                   :example {:name :temp-file :params {}}}
+                  [_]
+                  temp-file)
 
 
-(defmethod action/action-fn ::temp-dir [_] temp-dir)
+(action/defaction action/action-fn
+                  ::temp-dir
+                  "Create a unique temporary directory"
+                  {:params-schema [:map [:folder {:optional true} :string] [:prefix {:optional true} :string]]
+                   :result-schema [:map [:file-name :string] [:path :string]]
+                   :effects "filesystem write"
+                   :notes
+                   "Uses the system temporary directory unless :folder is supplied. The caller removes the directory."
+                   :example {:name :temp-dir :params {}}}
+                  [_]
+                  temp-dir)
 
 
-(defmethod action/action-fn ::copy [_] copy-file)
+(action/defaction action/action-fn
+                  ::copy
+                  "Copy a local file or directory"
+                  {:params-schema
+                   [:map
+                    [:path :string]
+                    [:destination :string]
+                    [:overwrite? {:optional true} :boolean]
+                    [:recursive? {:optional true} :boolean]]
+                   :result-schema [:map [:file-name :string] [:path :string]]
+                   :effects "filesystem write"
+                   :notes
+                   "Directories require :recursive? true. Symbolic links are rejected. Existing destinations require :overwrite? true."
+                   :example {:name :copy :params {:path "./input.csv" :destination "./backup.csv"}}}
+                  [_]
+                  copy-file)
 
 
-(defmethod action/action-fn ::move [_] move-file)
+(action/defaction action/action-fn
+                  ::move
+                  "Move or rename a local file or directory"
+                  {:params-schema
+                   [:map
+                    [:path :string]
+                    [:destination :string]
+                    [:overwrite? {:optional true} :boolean]
+                    [:recursive? {:optional true} :boolean]]
+                   :result-schema [:map [:file-name :string] [:path :string]]
+                   :effects "filesystem write and delete"
+                   :notes
+                   "Directories require :recursive? true. Existing destinations require :overwrite? true."
+                   :example {:name :move :params {:path "./input.csv" :destination "./archive.csv"}}}
+                  [_]
+                  move-file)
 
 
-(defmethod action/action-fn ::delete [_] delete-file)
+(action/defaction action/action-fn
+                  ::delete
+                  "Delete a local file or directory"
+                  {:params-schema [:map [:path :string] [:recursive? {:optional true} :boolean]]
+                   :result-schema :boolean
+                   :effects "filesystem delete"
+                   :notes
+                   "Returns whether the path was removed; missing paths return false. Nonempty directories require :recursive? true. Does not follow directory symlinks."
+                   :example {:name :delete :params {:path "./temporary.csv"}}}
+                  [_]
+                  delete-file)
 
 
-(defmethod action/action-fn ::checksum [_] checksum)
+(action/defaction action/action-fn
+                  ::checksum
+                  "Compute a streaming file checksum"
+                  {:params-schema [:map [:path :string] [:algorithm {:optional true} :string]]
+                   :result-schema [:map [:algorithm :string] [:checksum :string] [:path :string]]
+                   :effects "filesystem read"
+                   :notes
+                   "Defaults to SHA-256; :algorithm is a Java MessageDigest algorithm name. Returns lowercase hexadecimal."
+                   :example {:name :checksum :params {:path "./input.csv"}}}
+                  [_]
+                  checksum)
 
 
-(defmethod action/action-fn ::zip [_] zip-file)
+(action/defaction action/action-fn
+                  ::zip
+                  "Create a ZIP archive from a file or directory"
+                  {:params-schema
+                   [:map [:path :string] [:destination :string] [:overwrite? {:optional true} :boolean]]
+                   :result-schema [:map [:file-name :string] [:path :string]]
+                   :effects "filesystem read and write"
+                   :notes
+                   "Directory contents use relative entry names. Symlinks and a destination inside the source are rejected. Existing destinations require :overwrite? true."
+                   :example {:name :zip :params {:path "./reports" :destination "./reports.zip"}}}
+                  [_]
+                  zip-file)
 
 
-(defmethod action/action-fn ::unzip [_] unzip-file)
+(action/defaction
+ action/action-fn
+ ::unzip
+ "Extract a ZIP archive safely"
+ {:params-schema
+  [:map
+   [:path :string]
+   [:destination :string]
+   [:overwrite? {:optional true} :boolean]
+   [:max-entries {:optional true} [:int {:min 1}]]
+   [:max-bytes {:optional true} [:int {:min 0}]]]
+  :result-schema [:map [:file-name :string] [:path :string]]
+  :effects "filesystem read and write"
+  :notes
+  "Rejects absolute paths, traversal, and symbolic-link destinations. Defaults to 10000 entries and 1 GiB total expanded bytes. Existing files require :overwrite? true. A failed extraction can leave earlier completed entries."
+  :example {:name :unzip :params {:path "./reports.zip" :destination "./reports"}}}
+ [_]
+ unzip-file)
 
 
-(defmethod action/action-fn ::gzip [_] gzip-file)
+(action/defaction action/action-fn
+                  ::gzip
+                  "Compress one file with gzip"
+                  {:params-schema
+                   [:map [:path :string] [:destination :string] [:overwrite? {:optional true} :boolean]]
+                   :result-schema [:map [:file-name :string] [:path :string]]
+                   :effects "filesystem read and write"
+                   :notes "Writes through a staging file. Existing destinations require :overwrite? true."
+                   :example {:name :gzip :params {:path "./input.csv" :destination "./input.csv.gz"}}}
+                  [_]
+                  gzip-file)
 
 
-(defmethod action/action-fn ::gunzip [_] gunzip-file)
+(action/defaction action/action-fn
+                  ::gunzip
+                  "Decompress one gzip file"
+                  {:params-schema
+                   [:map
+                    [:path :string]
+                    [:destination :string]
+                    [:overwrite? {:optional true} :boolean]
+                    [:max-bytes {:optional true} [:int {:min 0}]]]
+                   :result-schema [:map [:file-name :string] [:path :string]]
+                   :effects "filesystem read and write"
+                   :notes
+                   "Defaults to 1 GiB expanded bytes. Writes through staging; existing destinations require :overwrite? true."
+                   :example {:name :gunzip :params {:path "./input.csv.gz" :destination "./input.csv"}}}
+                  [_]
+                  gunzip-file)

@@ -1,11 +1,11 @@
 {:collet/artifact
- {:description       "Lucene actions for Collet"
-  :public-namespaces [collet.actions.lucene]
-  :publish?          true
-  :kind              :library
-  :catalogue         "collet/catalogue/collet-action-lucene.edn"}
-
- :paths ["src" "resources"]
+ {:description          "Lucene actions for Collet"
+  :public-namespaces    [collet.actions.lucene]
+  :publish?             true
+  :kind                 :library
+  :catalogue            "collet/catalogue/collet-action-lucene.edn"
+  :catalogue-namespaces [collet.actions.lucene]}
+ :paths ["src"]
  :deps {org.clojure/clojure                  {:mvn/version "1.12.6"}
         io.velio/collet-core                 {:local/root "../collet-core"}
         metosin/malli                        {:mvn/version "0.20.3"}

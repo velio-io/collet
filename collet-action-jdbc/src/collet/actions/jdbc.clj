@@ -312,9 +312,41 @@
           {:collet.arrow/skip-conversion? true})))))
 
 
-(defmethod action/action-fn ::query
-  [_]
-  make-query)
+(action/defaction action/action-fn
+                  ::query
+                  "Read SQL rows"
+                  {:params-schema
+                   [:map
+                    [:connection
+                     [:or
+                      :string
+                      [:map
+                       [:dbtype {:optional true} :string]
+                       [:host {:optional true} :string]
+                       [:port {:optional true} :int]
+                       [:dbname {:optional true} :string]
+                       [:jdbc-url {:optional true} :string]
+                       [:user {:optional true} :string]
+                       [:password {:optional true} :string]
+                       [:auto-commit {:optional true} :boolean]]]]
+                    [:query [:or :map [:vector :any]]]
+                    [:options {:optional true} :map]
+                    [:prefix-table? {:optional true} :boolean]
+                    [:timeout {:optional true} :int]
+                    [:fetch-size {:optional true} :int]
+                    [:preserve-types? {:optional true} :boolean]
+                    [:concurrency {:optional true} :keyword]
+                    [:result-type {:optional true} :keyword]
+                    [:cursors {:optional true} :keyword]]
+                   :effects "database access; SQL may write"
+                   :notes
+                   "Queries and statements execute real SQL. Returning a bounded sample does not bound database work."
+                   :example
+                   {:name      :query
+                    :selectors {db [:config :database]}
+                    :params    {:connection db :query ["SELECT * FROM orders LIMIT 20"]}}}
+                  [_]
+                  make-query)
 
 
 (defn expand-datasets
@@ -369,6 +401,36 @@
       (jdbc/execute! conn query-string options))))
 
 
-(defmethod action/action-fn ::execute
-  [_]
-  execute-statement)
+(action/defaction action/action-fn
+                  ::execute
+                  "Execute a SQL statement or HoneySQL map"
+                  {:params-schema
+                   [:map
+                    [:connection
+                     [:or
+                      :string
+                      [:map
+                       [:dbtype {:optional true} :string]
+                       [:host {:optional true} :string]
+                       [:port {:optional true} :int]
+                       [:dbname {:optional true} :string]
+                       [:jdbc-url {:optional true} :string]
+                       [:user {:optional true} :string]
+                       [:password {:optional true} :string]
+                       [:auto-commit {:optional true} :boolean]]]]
+                    [:statement [:or :map [:vector :any]]]
+                    [:options {:optional true} :map]
+                    [:prefix-table? {:optional true} :boolean]
+                    [:timeout {:optional true} :int]]
+                   :effects "database access; SQL may write"
+                   :notes
+                   "Queries and statements execute real SQL. Returning a bounded sample does not bound database work."
+                   :example
+                   {:name :execute
+                    :selectors {db [:config :database]}
+                    :params
+                    {:connection db
+                     :statement
+                     ["INSERT INTO totals(day, currency, total) VALUES (?, ?, ?)" "2026-01-01" "EUR" 10]}}}
+                  [_]
+                  execute-statement)

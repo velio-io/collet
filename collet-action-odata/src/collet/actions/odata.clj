@@ -339,9 +339,29 @@
         (collet.http/make-request))))
 
 
-(defmethod action/action-fn ::request
-  [_]
-  odata-request)
+(action/defaction action/action-fn
+                  ::request
+                  "Query an OData endpoint with filters and pagination"
+                  {:params-schema
+                   [:map
+                    [:service-url :string]
+                    [:segment :any]
+                    [:filter {:optional true} :any]
+                    [:select {:optional true} :any]
+                    [:expand {:optional true} :any]
+                    [:order {:optional true} :any]
+                    [:top {:optional true} :int]
+                    [:skip {:optional true} :int]
+                    [:count {:optional true} :boolean]
+                    [:follow-next-link {:optional true} :boolean]
+                    [:get-total-count {:optional true} :boolean]]
+                   :effects "network request"
+                   :notes "See the OData action guide for segment, filter, select and expand forms."
+                   :example
+                   {:name   :orders
+                    :params {:service-url "https://example.test/odata" :segment "Orders" :top 20}}}
+                  [_]
+                  odata-request)
 
 
 (defmethod action/prep ::request

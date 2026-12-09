@@ -1,11 +1,12 @@
 {:collet/artifact
- {:description       "SPARQL query, update and formatting actions for Collet"
-  :public-namespaces [collet.actions.sparql]
-  :publish?          true
-  :initial-release?  true
-  :kind              :library
-  :catalogue         "collet/catalogue/collet-action-sparql.edn"}
- :paths ["src" "resources"]
+ {:description          "SPARQL query, update and formatting actions for Collet"
+  :public-namespaces    [collet.actions.sparql]
+  :publish?             true
+  :initial-release?     true
+  :kind                 :library
+  :catalogue            "collet/catalogue/collet-action-sparql.edn"
+  :catalogue-namespaces [collet.actions.sparql]}
+ :paths ["src"]
  :deps {org.clojure/clojure                  {:mvn/version "1.12.6"}
         io.velio/collet-core                 {:local/root "../collet-core"}
         io.velio/collet-action-http          {:local/root "../collet-action-http"}

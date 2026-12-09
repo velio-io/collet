@@ -1,11 +1,11 @@
 {:collet/artifact
- {:description       "S3 actions for Collet"
-  :public-namespaces [collet.actions.s3]
-  :publish?          true
-  :kind              :library
-  :catalogue         "collet/catalogue/collet-action-s3.edn"}
-
- :paths ["src" "resources"]
+ {:description          "S3 actions for Collet"
+  :public-namespaces    [collet.actions.s3]
+  :publish?             true
+  :kind                 :library
+  :catalogue            "collet/catalogue/collet-action-s3.edn"
+  :catalogue-namespaces [collet.actions.s3]}
+ :paths ["src"]
  :deps {org.clojure/clojure         {:mvn/version "1.12.6"}
         io.velio/collet-core        {:local/root "../collet-core"}
         io.velio/collet-action-file {:local/root "../collet-action-file"}

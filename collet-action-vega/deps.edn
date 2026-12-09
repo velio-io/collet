@@ -1,10 +1,10 @@
 {:collet/artifact
- {:description       "Vega rendering actions for Collet"
-  :public-namespaces [collet.actions.vega]
-  :publish?          true
-  :kind              :library
-  :catalogue         "collet/catalogue/collet-action-vega.edn"}
-
+ {:description          "Vega rendering actions for Collet"
+  :public-namespaces    [collet.actions.vega]
+  :publish?             true
+  :kind                 :library
+  :catalogue            "collet/catalogue/collet-action-vega.edn"
+  :catalogue-namespaces [collet.actions.vega]}
  :paths ["src" "resources"]
  :deps {org.clojure/clojure            {:mvn/version "1.12.6"}
         io.velio/collet-core           {:local/root "../collet-core"}

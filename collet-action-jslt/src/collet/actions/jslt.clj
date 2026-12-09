@@ -77,9 +77,16 @@
       (parse output))))
 
 
-(defmethod action/action-fn ::apply
-  [_]
-  apply-jslt-template)
+(action/defaction action/action-fn
+                  ::apply
+                  "Transform JSON with a JSLT template"
+                  {:params-schema
+                   [:map [:input :string] [:template :string] [:as {:optional true} [:enum :string :clj]]]
+                   :effects "pure transformation"
+                   :notes ""
+                   :example {:name :transform :params {:input "{}" :template "." :as :clj}}}
+                  [_]
+                  apply-jslt-template)
 
 
 (defmethod action/prep ::apply

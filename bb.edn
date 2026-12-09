@@ -20,6 +20,7 @@
 
     (defn test-unit! []
       (shell "clojure" "-T:build-test")
+      (shell "clojure" "-T:build" "prepare-workbench")
       (shell "clojure" "-M:kmono"
              "run" "--M"
              ":test"
@@ -105,7 +106,7 @@
    :task (module-command! "build" "build" *command-line-args*)}
 
   workbench:prepare
-  {:doc  "Prepare pinned dependency recipes for a source Workbench without building artifacts"
+  {:doc  "Prepare action catalogues and pinned dependency recipes for source Workbench"
    :task (no-args! "workbench:prepare"
                    *command-line-args*
                    ["clojure" "-T:build" "prepare-workbench"])}
