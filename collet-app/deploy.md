@@ -79,10 +79,10 @@ docker buildx inspect --bootstrap
 ```
 
 After `bb release` creates an application package tag, authenticate to the target
-registry and create a separate, clean, detached worktree of that exact tag. App and
-core versions are independent: derive the app version from the tag and ask the root
-build for the exact Kmono-resolved `io.velio/collet-core` version at that tagged
-commit. Both versions and the tag revision are required build inputs:
+registry and create a separate, clean, detached worktree of that exact tag. Use the
+tag for the app version and revision. Run `bb workbench:prepare` there to resolve
+the core and optional action versions from Kmono for the image's compatibility
+manifest.
 
 ```shell
 tag='io.velio/collet-app@0.2.8'
@@ -90,9 +90,18 @@ app_version=${tag##*@}
 docker_worktree=$(mktemp -d)
 git worktree add --detach "$docker_worktree" "$tag"
 cd "$docker_worktree"
-core_tag=$(git tag --merged HEAD --list 'io.velio/collet-core@*' \
-  --sort=-creatordate | head -1)
-core_version=${core_tag##*@}
+bb workbench:prepare
+manifest=target/workbench-knowledge/collet/knowledge/compatibility.edn
+core_version=$(bb -e '
+  (println (get-in (clojure.edn/read-string (slurp (first *command-line-args*)))
+                   [:packages "io.velio/collet-core" :version]))' "$manifest")
+compatibility_versions=$(bb -e '
+  (let [manifest (clojure.edn/read-string (slurp (first *command-line-args*)))
+        actions (dissoc (:packages manifest) "io.velio/collet-core")]
+    (prn (into (sorted-map)
+               (map (fn [[coordinate {:keys [version]}]]
+                      [(symbol coordinate) version]))
+               actions)))' "$manifest")
 revision=$(git rev-parse "$tag^{}")
 image="velioio/collet:$app_version"
 
@@ -102,6 +111,7 @@ docker buildx build \
   --build-arg COLLET_CORE_VERSION="$core_version" \
   --build-arg COLLET_VERSION="$app_version" \
   --build-arg COLLET_REVISION="$revision" \
+  --build-arg COLLET_COMPATIBILITY_VERSIONS="$compatibility_versions" \
   --tag "$image" \
   --platform linux/amd64 \
   --load .
@@ -114,6 +124,7 @@ docker buildx build \
   --build-arg COLLET_CORE_VERSION="$core_version" \
   --build-arg COLLET_VERSION="$app_version" \
   --build-arg COLLET_REVISION="$revision" \
+  --build-arg COLLET_COMPATIBILITY_VERSIONS="$compatibility_versions" \
   --tag "$image" \
   --tag velioio/collet:latest \
   --platform linux/arm64,linux/amd64 \

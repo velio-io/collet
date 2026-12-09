@@ -38,5 +38,6 @@ CLAUDE.md
 .openai
 /collet-app/ui/design
 package-lock.json
+!/collet-app/ui/package-lock.json
 .codex
 .claude

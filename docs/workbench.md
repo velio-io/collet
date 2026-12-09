@@ -273,6 +273,13 @@ In `collet-app/ui`:
 node --test tests/draft.test.mjs
 npm run test:ui
 npm run build
+```
+
+For the Sites distribution, provide `collet-app/ui/.openai/hosting.json` and run
+the Sites build before its tests.
+
+```sh
+npm run build:sites
 npm run test:sites
 ```
 
