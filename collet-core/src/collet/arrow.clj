@@ -16,23 +16,24 @@
    [java.lang AutoCloseable]
    [java.lang.ref Reference]
    [java.math BigDecimal BigInteger RoundingMode]
+   [java.nio ByteBuffer]
    [java.nio.channels FileChannel SeekableByteChannel]
    [java.nio.file OpenOption Path Paths StandardOpenOption]
    [java.time Duration Instant LocalDate LocalDateTime LocalTime ZoneOffset]
-   [java.util Date Map UUID]
+   [java.util Date LinkedHashMap Map UUID]
    [org.apache.arrow.memory RootAllocator]
    [org.apache.arrow.vector
-    BigIntVector BitVector DateDayVector Decimal256Vector DecimalVector DurationVector FieldVector Float4Vector
+    BigIntVector BitVector DateDayVector Decimal256Vector DecimalVector DurationVector FieldVector FixedSizeBinaryVector Float4Vector
     Float8Vector IntVector SmallIntVector TimeMicroVector TimeMilliVector TimeNanoVector TimeSecVector
-    TimeStampMicroVector TimeStampMilliVector TimeStampNanoVector TinyIntVector UInt1Vector UInt2Vector UInt4Vector
-    UInt8Vector VarCharVector VectorSchemaRoot]
+    TimeStampMicroVector TimeStampNanoVector TimeStampVector TinyIntVector UInt1Vector UInt2Vector UInt4Vector
+    UInt8Vector VarBinaryVector VarCharVector VectorSchemaRoot]
    [org.apache.arrow.vector.complex FixedSizeListVector ListVector MapVector StructVector]
    [org.apache.arrow.vector.complex.impl UnionListWriter]
    [org.apache.arrow.vector.holders NullableDurationHolder]
    [org.apache.arrow.vector.ipc ArrowFileReader ArrowFileWriter ArrowReader]
-   [org.apache.arrow.vector.types DateUnit FloatingPointPrecision TimeUnit]
+   [org.apache.arrow.vector.types DateUnit FloatingPointPrecision TimeUnit Types]
    [org.apache.arrow.vector.types.pojo
-    ArrowType ArrowType$Bool ArrowType$Date ArrowType$Decimal ArrowType$Duration ArrowType$FixedSizeList ArrowType$FloatingPoint
+    ArrowType ArrowType$Binary ArrowType$Bool ArrowType$Date ArrowType$Decimal ArrowType$Duration ArrowType$FixedSizeBinary ArrowType$FixedSizeList ArrowType$FloatingPoint
     ArrowType$Int ArrowType$List ArrowType$Map ArrowType$Struct ArrowType$Time ArrowType$Timestamp ArrowType$Utf8 Field FieldType
     Schema]
    [org.apache.arrow.vector.util Text]))
@@ -49,9 +50,9 @@
   #{:boolean
     :uint8 :int8 :uint16 :int16 :uint32 :int32 :uint64 :int64
     :float32 :float64
-    :epoch-days :local-date :local-time :local-date-time
+    :epoch-days :local-date :local-time :local-date-time :local-date-time-nanos
     :time-nanoseconds :time-microseconds :time-milliseconds :time-seconds
-    :duration :string :uuid :text :encoded-text
+    :duration :binary :string :uuid :text :encoded-text
     :instant :epoch-milliseconds :epoch-microseconds :epoch-nanoseconds})
 
 
@@ -327,7 +328,7 @@
 
 
 (defn- decimal-scale?
-  [{:keys [bit-width precision scale] :as descriptor}]
+  [{:keys [precision scale] :as descriptor}]
   (if (and (decimal-bit-width? descriptor)
            (decimal-precision? descriptor))
     (and (integer? scale)
@@ -882,11 +883,13 @@
     :local-date (ArrowType$Date. DateUnit/DAY)
     :local-time (ArrowType$Time. TimeUnit/MICROSECOND (int 64))
     :local-date-time (ArrowType$Timestamp. TimeUnit/MICROSECOND nil)
+    :local-date-time-nanos (ArrowType$Timestamp. TimeUnit/NANOSECOND nil)
     :time-nanoseconds (ArrowType$Time. TimeUnit/NANOSECOND (int 64))
     :time-microseconds (ArrowType$Time. TimeUnit/MICROSECOND (int 64))
     :time-milliseconds (ArrowType$Time. TimeUnit/MILLISECOND (int 32))
     :time-seconds (ArrowType$Time. TimeUnit/SECOND (int 32))
     :duration (ArrowType$Duration. TimeUnit/MICROSECOND)
+    :binary ArrowType$Binary/INSTANCE
     :string (ArrowType$Utf8.)
     :uuid (ArrowType$Utf8.)
     :text (ArrowType$Utf8.)
@@ -948,9 +951,15 @@
                            (decimal-metadata descriptor))
                nil)
 
-       (Field. field-name
-               (field-type nullable? (scalar-arrow-type descriptor) nil)
-               nil)))))
+       (if (and (= :uuid type) (= "arrow.uuid" (:extension descriptor)))
+         (Field. field-name
+                 (field-type nullable?
+                             (ArrowType$FixedSizeBinary. 16)
+                             {"ARROW:extension:name" "arrow.uuid" "ARROW:extension:metadata" ""})
+                 nil)
+         (Field. field-name
+                 (field-type nullable? (scalar-arrow-type descriptor) nil)
+                 nil))))))
 
 
 (defn create-zoned-field
@@ -1031,11 +1040,13 @@
     :local-date (.writeDateDay list-writer (.toEpochDay ^LocalDate item))
     :local-time (.writeTimeMicro list-writer (local-time->micros item))
     :local-date-time (.writeTimeStampMicro list-writer (date-time->micros item))
+    :local-date-time-nanos (.writeTimeStampNano list-writer (instant->nanos (.toInstant ^LocalDateTime item ZoneOffset/UTC)))
     :time-nanoseconds (.writeTimeNano list-writer (.toNanoOfDay ^LocalTime item))
     :time-microseconds (.writeTimeMicro list-writer (local-time->micros item))
     :time-milliseconds (.writeTimeMilli list-writer (local-time->millis item))
     :time-seconds (.writeTimeSec list-writer (.toSecondOfDay ^LocalTime item))
     :duration (.writeDuration list-writer (duration->micros item))
+    :binary (.writeVarBinary list-writer ^bytes item)
     (:string :uuid :text :encoded-text) (.writeVarChar list-writer (str item))
     :instant (.writeTimeStampMicro list-writer (instant->micros item))
     :epoch-milliseconds (.writeTimeStampMilli list-writer (.toEpochMilli ^Instant item))
@@ -1196,11 +1207,13 @@
         (value-error! path descriptor :expected-local-time value))
       (.setSafe ^TimeMicroVector arrow-vector (int index) (local-time->micros value)))
 
-    :local-date-time
+    (:local-date-time :local-date-time-nanos)
     (do
       (when-not (instance? LocalDateTime value)
         (value-error! path descriptor :expected-local-date-time value))
-      (.setSafe ^TimeStampMicroVector arrow-vector (int index) (date-time->micros value)))
+      (if (= :local-date-time-nanos (:type descriptor))
+        (.setSafe ^TimeStampNanoVector arrow-vector (int index) (instant->nanos (.toInstant ^LocalDateTime value ZoneOffset/UTC)))
+        (.setSafe ^TimeStampMicroVector arrow-vector (int index) (date-time->micros value))))
 
     :time-nanoseconds
     (do
@@ -1232,26 +1245,37 @@
         (value-error! path descriptor :expected-duration value))
       (.setSafe ^DurationVector arrow-vector (int index) (duration->micros value)))
 
+    :binary
+    (do
+      (when-not (bytes? value) (value-error! path descriptor :expected-bytes value))
+      (.setSafe ^VarBinaryVector arrow-vector (int index) ^bytes value))
+
     (:string :uuid :text :encoded-text)
-    (.setSafe ^VarCharVector arrow-vector (int index) (Text. (str value)))
+    (if (instance? FixedSizeBinaryVector arrow-vector)
+      (let [^UUID id (if (uuid? value) value (UUID/fromString (str value)))
+            buffer   (doto (ByteBuffer/allocate 16)
+                       (.putLong (.getMostSignificantBits id))
+                       (.putLong (.getLeastSignificantBits id)))]
+        (.setSafe ^FixedSizeBinaryVector arrow-vector (int index) (.array buffer)))
+      (.setSafe ^VarCharVector arrow-vector (int index) (Text. (str value))))
 
     (:instant :epoch-microseconds)
     (do
       (when-not (instance? Instant value)
         (value-error! path descriptor :expected-instant value))
-      (.setSafe ^TimeStampMicroVector arrow-vector (int index) (instant->micros value)))
+      (.setSafe ^TimeStampVector arrow-vector (int index) (instant->micros value)))
 
     :epoch-milliseconds
     (do
       (when-not (instance? Instant value)
         (value-error! path descriptor :expected-instant value))
-      (.setSafe ^TimeStampMilliVector arrow-vector (int index) (.toEpochMilli ^Instant value)))
+      (.setSafe ^TimeStampVector arrow-vector (int index) (.toEpochMilli ^Instant value)))
 
     :epoch-nanoseconds
     (do
       (when-not (instance? Instant value)
         (value-error! path descriptor :expected-instant value))
-      (.setSafe ^TimeStampNanoVector arrow-vector (int index) (instant->nanos value)))
+      (.setSafe ^TimeStampVector arrow-vector (int index) (instant->nanos value)))
 
     :decimal
     (write-decimal! arrow-vector descriptor index value path)))
@@ -1604,6 +1628,8 @@
 (defn- object-column-schema?
   [descriptor]
   (case (:type descriptor)
+    (:local-date-time-nanos :binary) true
+    :uuid (= "arrow.uuid" (:extension descriptor))
     :struct true
     :map true
     :fixed-size-list true
@@ -1656,10 +1682,16 @@
       (nil? value)
       nil
 
+      ;; DuckDB's lossless Arrow export uses arrow.bool8, including in structs.
+      (and (= :boolean type) (number? value))
+      (not (zero? value))
+
       (= :uuid type)
-      (if (instance? UUID value)
-        value
-        (parse-uuid (str value)))
+      (cond
+        (uuid? value) value
+        (bytes? value) (let [buffer (ByteBuffer/wrap ^bytes value)]
+                         (UUID. (.getLong buffer) (.getLong buffer)))
+        :else (parse-uuid (str value)))
 
       (contains? varchar-types type)
       (str value)
@@ -1707,7 +1739,7 @@
         value
         (micros->duration value))
 
-      (= :local-date-time type)
+      (#{:local-date-time :local-date-time-nanos} type)
       (cond
         (instance? LocalDateTime value)
         value
@@ -1716,7 +1748,10 @@
         (LocalDateTime/ofInstant ^Instant value ZoneOffset/UTC)
 
         :else
-        (LocalDateTime/ofInstant (micros->instant value) ZoneOffset/UTC))
+        (LocalDateTime/ofInstant (if (= type :local-date-time-nanos)
+                                   (Instant/ofEpochSecond 0 (long value))
+                                   (micros->instant value))
+                                 ZoneOffset/UTC))
 
       (= :instant type)
       (cond
@@ -1749,46 +1784,45 @@
       value)))
 
 
+(defn- decode-value [descriptor value]
+  (if (nil? value)
+    nil
+    (case (:type descriptor)
+      :struct
+      (reduce
+       (fn [result field]
+         (assoc result
+           (:key field)
+           (decode-value field (raw-map-value value field))))
+       {}
+       (:fields descriptor))
+
+      :map
+      (into {}
+            (map (fn [entry]
+                   (let [{:keys [key-type value-type]} descriptor]
+                     [(decode-value key-type (raw-map-value entry {:key "key" :name "key"}))
+                      (decode-value value-type (raw-map-value entry {:key "value" :name "value"}))])))
+            value)
+
+      (:list :fixed-size-list)
+      (mapv #(decode-value (:element descriptor) %) value)
+
+      :decimal
+      (let [decimal (if (instance? BigDecimal value)
+                      value
+                      (BigDecimal. (str value)))]
+        (if (= :big-integer (:logical-type descriptor))
+          (.toBigIntegerExact ^BigDecimal decimal)
+          decimal))
+
+      (logical-scalar descriptor value))))
+
+
 (defn logical-value
   "Convert an Arrow vector object into the declared logical Clojure value."
   [descriptor value]
-  (let [descriptor (normalize-descriptor descriptor)]
-    (if (nil? value)
-      nil
-      (case (:type descriptor)
-        :struct
-        (reduce
-         (fn [result field]
-           (assoc result
-             (:key field)
-             (logical-value field (raw-map-value value field))))
-         {}
-         (:fields descriptor))
-
-        :map
-        (into {}
-              (map (fn [entry]
-                     [(logical-value (:key-type descriptor)
-                                     (raw-map-value entry {:key "key" :name "key"}))
-                      (logical-value (:value-type descriptor)
-                                     (raw-map-value entry {:key "value" :name "value"}))]))
-              value)
-
-        :list
-        (mapv #(logical-value (:element descriptor) %) value)
-
-        :fixed-size-list
-        (mapv #(logical-value (:element descriptor) %) value)
-
-        :decimal
-        (let [decimal (if (instance? BigDecimal value)
-                        value
-                        (BigDecimal. (str value)))]
-          (if (= :big-integer (:logical-type descriptor))
-            (.toBigIntegerExact decimal)
-            decimal))
-
-        (logical-scalar descriptor value)))))
+  (decode-value (normalize-descriptor descriptor) value))
 
 
 (defn- root->records
@@ -1837,7 +1871,7 @@
         (into {}
               (keep (fn [field]
                       ;; TMD's packed temporal columns have microsecond precision.
-                      (when (contains? #{:time-nanoseconds :epoch-nanoseconds}
+                      (when (contains? #{:time-nanoseconds :epoch-nanoseconds :local-date-time-nanos :binary}
                                        (:type field))
                         [(:key field) :object])))
               (:fields schema))
@@ -1846,7 +1880,8 @@
           (ds/->dataset (root->records root schema)
                         {:parser-fn precision-sensitive-columns})
           (ds/->dataset (root->records root schema)))]
-    (with-meta dataset {:arrow-columns schema})))
+    ;; A row map loses insertion order once it becomes a hash map.
+    (with-meta (ds/select-columns dataset (mapv :key (:fields schema))) {:arrow-columns schema})))
 
 
 (defn- close-quietly!
@@ -1858,20 +1893,23 @@
 
 
 (defn- reader-batch-seq
-  "Lazily load and detach one Arrow record batch per sequence element."
-  [^ArrowReader reader close! root->batch metadata]
+  "Drain each root's detached batches before advancing the reusable Arrow vectors."
+  [^ArrowReader reader close! root->batches metadata]
   (let [[owner close-reader!] (stream/owned close!)
-        step (fn step []
+        step (fn step [pending]
                (lazy-seq
                 (try
-                  (if (.loadNextBatch reader)
-                    (cons (root->batch (.getVectorSchemaRoot reader)) (step))
-                    (do (close-reader!) nil))
+                  (loop [batches pending]
+                    (if-let [xs (seq batches)]
+                      (cons (first xs) (step (rest xs)))
+                      (if (.loadNextBatch reader)
+                        (recur (root->batches (.getVectorSchemaRoot reader)))
+                        (do (close-reader!) nil))))
                   (catch Throwable error
                     (close-reader!)
                     (throw error))
                   (finally (Reference/reachabilityFence owner)))))]
-    (with-meta (step) (assoc metadata :collet/close close-reader!))))
+    (with-meta (step nil) (assoc metadata :collet/close close-reader!))))
 
 
 (defn- nested-dataset-seq
@@ -1885,7 +1923,7 @@
         (close-quietly! reader)
         (close-quietly! channel)
         (close-quietly! allocator))
-     #(root->dataset % schema)
+     #(list (root->dataset % schema))
      {:ds-seq true :arrow-columns schema})))
 
 
@@ -1899,8 +1937,116 @@
   (let [schema (normalize-schema columns)]
     (reader-batch-seq reader
                       close!
-                      #(root->dataset % schema)
+                      #(list (root->dataset % schema))
                       {:ds-seq true :arrow-columns schema})))
+
+
+(def ^:private external-scalars
+  {"BIT"              :boolean
+   "SMALLINT"         :int16
+   "INT"              :int32
+   "BIGINT"           :int64
+   "UINT1"            :uint8
+   "UINT2"            :uint16
+   "UINT4"            :uint32
+   "UINT8"            :uint64
+   "FLOAT4"           :float32
+   "FLOAT8"           :float64
+   "VARBINARY"        :binary
+   "LARGEVARBINARY"   :binary
+   "VARCHAR"          :string
+   "LARGEVARCHAR"     :string
+   "DATEDAY"          :local-date
+   "TIMEMICRO"        :time-microseconds
+   "TIMENANO"         :time-nanoseconds
+   "TIMESTAMPMICRO"   :local-date-time
+   "TIMESTAMPNANO"    :local-date-time-nanos
+   "TIMESTAMPMICROTZ" :instant
+   "TIMESTAMPNANOTZ"  :epoch-nanoseconds})
+
+
+(defn- external-descriptor
+  "Describe the source field once, before detaching any rows, including nested UUIDs."
+  [^Field field key-fn]
+  (let [t        (.getType field)
+        kind     (.name (Types/getMinorTypeForArrowType t))
+        children (.getChildren field)
+        child    #(external-descriptor % key-fn)]
+    (case kind
+      "STRUCT"
+      {:type   :struct
+       :fields (mapv (fn [^Field f]
+                       (assoc (child f)
+                         :name (.getName f)
+                         :key (key-fn (.getName f))))
+                     children)}
+
+      "MAP"
+      (let [[k v] (.getChildren ^Field (first children))]
+        {:type :map :key-type (assoc (child k) :nullable? false) :value-type (child v)})
+
+      ("LIST" "FIXED_SIZE_LIST" "LARGELIST")
+      {:type :list :element (child (first children))}
+
+      "TINYINT"
+      {:type (if (= "arrow.bool8" (get (.getMetadata field) "ARROW:extension:name")) :boolean :int8)}
+
+      ("DECIMAL" "DECIMAL256")
+      {:type      :decimal
+       :precision (.getPrecision ^ArrowType$Decimal t)
+       :scale     (.getScale ^ArrowType$Decimal t)
+       :bit-width (.getBitWidth ^ArrowType$Decimal t)}
+
+      "FIXEDSIZEBINARY"
+      (if (= "arrow.uuid" (get (.getMetadata field) "ARROW:extension:name"))
+        {:type :uuid :extension "arrow.uuid"}
+        {:type :binary})
+
+      {:type (get external-scalars kind :unsupported)})))
+
+
+(defn- external-dataset [columns options schema start end]
+  (let [data (LinkedHashMap.)]
+    (doseq [[k ^FieldVector v decode] columns]
+      (.put data k (mapv #(decode (.getObject v (int %))) (range start end))))
+    (vary-meta (ds/->dataset data options) assoc ::external-schema schema)))
+
+
+(defn- external-slices [^VectorSchemaRoot root build]
+  ;; An external file has no manifest with a maximum row width. Estimate from
+  ;; this Arrow batch and detach wide batches in smaller, unchunked slices.
+  (let [n     (.getRowCount root)
+        bytes (reduce + (map #(.getBufferSize ^FieldVector %) (.getFieldVectors root)))
+        size  (max 1 (min stream/row-limit (quot (* stream/byte-target n) (max 1 bytes))))]
+    (letfn [(step [start]
+              (lazy-seq
+               (when (< start n)
+                 (let [end (min n (+ start size))]
+                   (cons (build start end) (step end))))))]
+      (step 0))))
+
+
+(defn reader->external-batches
+  "Detach Arrow batches using source column types, including an empty file's columns."
+  [^ArrowReader reader names key-fn options close!]
+  (let [root    (.getVectorSchemaRoot reader)
+        vectors (.getFieldVectors root)
+        fields  (mapv (fn [k ^FieldVector v]
+                        (let [f (.getField v)]
+                          (assoc (external-descriptor f key-fn)
+                            :key k
+                            :name (.getName f))))
+                      names
+                      vectors)
+        ;; Validate only on write. Even when a type is outside the durable
+        ;; schema, reads and projections still work. Never fall back to sampling.
+        schema  {:version schema-version :fields fields}
+        columns (mapv (fn [k v field] [k v (partial decode-value field)]) names vectors fields)
+        build   (partial external-dataset columns options schema)
+        batches (reader-batch-seq reader close! #(external-slices % build) {:ds-seq true})]
+    (if (seq batches)
+      batches
+      (list (build 0 0)))))
 
 
 (defn reader->record-batches
@@ -1910,7 +2056,7 @@
   format adapter rewrites their physical representation."
   [^ArrowReader reader columns close!]
   (let [schema (normalize-schema columns)]
-    (reader-batch-seq reader close! #(root->records % schema) nil)))
+    (reader-batch-seq reader close! #(list (root->records % schema)) nil)))
 
 
 (defn read-arrow-record-batches

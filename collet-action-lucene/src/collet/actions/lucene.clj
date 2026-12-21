@@ -1148,52 +1148,48 @@
        (throw (Exception. "Lucene query is invalid"))))))
 
 
-(action/defaction action/action-fn
-                  ::index
-                  "Index records from supported files into Lucene"
-                  {:params-schema
-                   [:map
-                    [:index-path :string]
-                    [:docs-path {:optional true} :string]
-                    [:input {:optional true} :any]
-                    [:extensions {:optional true} [:set :any]]
-                    [:exclude-patterns {:optional true} [:set :any]]
-                    [:dataset-opts {:optional true} :map]
-                    [:commit-every-n {:optional true} :int]
-                    [:fail-fast? {:optional true} :boolean]
-                    [:open-mode {:optional true} [:enum :create :create-or-append :append]]
-                    [:ram-buffer-mb {:optional true} number?]
-                    [:analyzer {:optional true} :any]]
-                   :effects "filesystem read and index write"
-                   :notes ""
-                   :example
-                   {:name   :index
-                    :params {:index-path "data/index" :docs-path "data/orders" :extensions #{:parquet}}}}
-                  [_]
-                  (fn [{:keys [index-path input docs-path] :as opts}]
-                    (index! (assoc opts
-                              :index-path index-path
-                              :input (or input docs-path)))))
+(action/defaction index
+  "Index records from supported files into Lucene"
+  {::action/catalogue {:params-schema
+                       [:map
+                        [:index-path :string]
+                        [:docs-path {:optional true} :string]
+                        [:input {:optional true} :any]
+                        [:extensions {:optional true} [:set :any]]
+                        [:exclude-patterns {:optional true} [:set :any]]
+                        [:dataset-opts {:optional true} :map]
+                        [:commit-every-n {:optional true} :int]
+                        [:fail-fast? {:optional true} :boolean]
+                        [:open-mode {:optional true} [:enum :create :create-or-append :append]]
+                        [:ram-buffer-mb {:optional true} number?]
+                        [:analyzer {:optional true} :any]]
+                       :effects "filesystem read and index write"
+                       :notes ""
+                       :example
+                       {:name   :index
+                        :params {:index-path "data/index" :docs-path "data/orders" :extensions #{:parquet}}}}}
+  [{:keys [index-path input docs-path] :as opts}]
+  (index! (assoc opts
+            :index-path index-path
+            :input (or input docs-path))))
 
 
-(action/defaction action/action-fn
-                  ::query
-                  "Search a Lucene index"
-                  {:params-schema [:map [:index :string] [:query :any] [:limit {:optional true} :int]]
-                   :effects       "filesystem read"
-                   :notes         "Supports QueryParser strings and runtime Lucene Query objects."
-                   :example       {:name :search :params {:index "data/index" :query "currency:EUR" :limit 20}}}
-                  [_]
-                  (fn [{:keys [index query default analyzer searcher limit offset fields include-score?]}]
-                    (let [query-str (compile-lucene-query query)]
-                      (-> {:index-path index
-                           :query      query-str}
-                          (utils/assoc-some
-                           :analyzer analyzer
-                           :searcher searcher
-                           :default-field default
-                           :limit limit
-                           :offset offset
-                           :fields fields
-                           :include-score? include-score?)
-                          (search)))))
+(action/defaction query
+  "Search a Lucene index"
+  {::action/catalogue {:params-schema [:map [:index :string] [:query :any] [:limit {:optional true} :int]]
+                       :effects       "filesystem read"
+                       :notes         "Supports QueryParser strings and runtime Lucene Query objects."
+                       :example       {:name :search :params {:index "data/index" :query "currency:EUR" :limit 20}}}}
+  [{:keys [index query default analyzer searcher limit offset fields include-score?]}]
+  (let [query-str (compile-lucene-query query)]
+    (-> {:index-path index
+         :query      query-str}
+        (utils/assoc-some
+         :analyzer analyzer
+         :searcher searcher
+         :default-field default
+         :limit limit
+         :offset offset
+         :fields fields
+         :include-score? include-score?)
+        (search))))

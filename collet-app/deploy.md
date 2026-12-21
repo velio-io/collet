@@ -34,6 +34,31 @@ The application library JAR can be installed independently with
 `bb install collet-app`; the executable artifact remains
 `collet-app/target/collet.jar` with main namespace `collet.main`.
 
+## Java4Shell (CVE-2026-114938)
+
+Java4Shell affects the HotSpot Base64 decoder on x86-64 systems with AVX-512
+VBMI when an affected JVM decodes untrusted input. The Docker image built from
+this source uses Temurin `25.0.5.1+2`. For the standalone JAR, install that build
+or a later patched JDK and restart Collet. For older Collet releases on Java 21,
+Temurin `21.0.13.1+2` is the first fixed build on that release line. Check the
+runtime with `java -version` or `docker exec <container> java -version`.
+
+### Temporary mitigation for existing AMD64 deployments
+
+Until you can upgrade the affected JVM, append `-XX:-UseBASE64Intrinsics` to
+the existing `JAVA_TOOL_OPTIONS` in the service environment and restart Collet.
+
+For Docker, recreate the container with the updated environment and keep its
+existing configuration and data mounts. If you set `JAVA_TOOL_OPTIONS` in the
+shell that launches Docker, add this argument before the image name to preserve
+its current value and append the workaround.
+
+```shell
+-e "JAVA_TOOL_OPTIONS=${JAVA_TOOL_OPTIONS:+${JAVA_TOOL_OPTIONS} }-XX:-UseBASE64Intrinsics"
+```
+
+[Eclipse Temurin advisory](https://adoptium.net/news/2026/11/temurin-november-2026-cspu-java4shell)
+
 ## Local Docker image
 
 The Docker build context must be the repository root. The builder uses the Kmono
@@ -41,7 +66,8 @@ workspace and action sources to generate the Workbench catalogue. It prepares th
 pinned development LLM SDK snapshot in the builder stage.
 
 ```shell
-docker build -f collet-app/Dockerfile -t collet .
+docker build --pull -f collet-app/Dockerfile -t collet .
+docker run --rm collet java -version
 
 docker run --rm \
   -v collet-data:/data/collet \
@@ -107,7 +133,7 @@ revision=$(git rev-parse "$tag^{}")
 image="velioio/collet:$app_version"
 
 # Build one local platform first so its labels and embedded JAR can be checked.
-docker buildx build \
+docker buildx build --pull \
   -f collet-app/Dockerfile \
   --build-arg COLLET_CORE_VERSION="$core_version" \
   --build-arg COLLET_VERSION="$app_version" \
@@ -120,7 +146,7 @@ docker run --rm -e PIPELINE_SPEC='{:name :release-check :tasks []}' \
   -e PIPELINE_CONFIG='{}' "$image"
 
 # Only publish the multi-architecture image after local verification succeeds.
-docker buildx build \
+docker buildx build --pull \
   -f collet-app/Dockerfile \
   --build-arg COLLET_CORE_VERSION="$core_version" \
   --build-arg COLLET_VERSION="$app_version" \

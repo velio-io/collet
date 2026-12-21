@@ -695,6 +695,8 @@
         (is (= :done (:run/status result)))
         (is (= :dataset (:artifact/kind artifact)))
         (is (= 0 (:artifact/records artifact)))
+        (is (empty? (:extract run)) "An empty artifact must not trigger :not-empty? conditions")
+        (is (= [:id] (mapv :key (-> run :extract meta :arrow-columns :fields))))
         (is (empty? (mapcat ds/rows (:extract run)))))
       (finally
        (collet/close ctx)
@@ -1391,6 +1393,8 @@
             (is (= 12 @seen))
             (is (= 6 (get-in output [:artifact :artifact/parts])))
             (let [handle (runtime/read-scratch-output output)]
+              ;; Each two-row part should be read in smaller Arrow batches.
+              (is (= (repeat 12 1) (mapv ds/row-count handle)))
               (dotimes [_ 2]
                 (is (= (range 12) (mapv :id (mapcat ds/rows handle)))))
               (is (= 12 @seen)))

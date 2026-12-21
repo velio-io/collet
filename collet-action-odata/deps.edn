@@ -6,7 +6,7 @@
   :catalogue            "collet/catalogue/collet-action-odata.edn"
   :catalogue-namespaces [collet.actions.odata]}
  :paths ["src"]
- :deps {org.clojure/clojure         {:mvn/version "1.12.6"}
+ :deps {org.clojure/clojure         {:mvn/version "1.12.8"}
         io.velio/collet-core        {:local/root "../collet-core"}
         io.velio/collet-action-http {:local/root "../collet-action-http"}
         metosin/malli               {:mvn/version "0.20.3"}}

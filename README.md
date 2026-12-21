@@ -410,6 +410,9 @@ the [github-productivity-pipeline.edn](examples/github-developer-productivity/gi
 
 ### Using Collet with Docker
 
+If you run Collet on AMD64 with an affected Java runtime, follow the temporary
+workaround until you can upgrade. [Java4Shell deployment instructions](./collet-app/deploy.md#java4shell-cve-2026-114938)
+
 Pull the latest Collet image from DockerHub:
 
 ```shell

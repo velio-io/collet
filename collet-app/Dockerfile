@@ -48,7 +48,7 @@ RUN clojure -T:build build :module :collet-app \
       :compatibility-versions "${COLLET_COMPATIBILITY_VERSIONS}"
 
 
-FROM eclipse-temurin:25.0.3_9-jre
+FROM eclipse-temurin:25.0.5.1_2-jre-resolute
 
 ARG COLLET_VERSION
 ARG COLLET_REVISION

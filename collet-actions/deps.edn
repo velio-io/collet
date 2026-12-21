@@ -10,7 +10,7 @@
   :kind              :library}
 
  :paths []
- :deps {org.clojure/clojure           {:mvn/version "1.12.6"}
+ :deps {org.clojure/clojure           {:mvn/version "1.12.8"}
         io.velio/collet-action-http   {:local/root "../collet-action-http"}
         io.velio/collet-action-file   {:local/root "../collet-action-file"}
         io.velio/collet-action-odata  {:local/root "../collet-action-odata"}

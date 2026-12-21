@@ -6,7 +6,7 @@
   :catalogue            "collet/catalogue/collet-action-lucene.edn"
   :catalogue-namespaces [collet.actions.lucene]}
  :paths ["src"]
- :deps {org.clojure/clojure                  {:mvn/version "1.12.6"}
+ :deps {org.clojure/clojure                  {:mvn/version "1.12.8"}
         io.velio/collet-core                 {:local/root "../collet-core"}
         metosin/malli                        {:mvn/version "0.20.3"}
         techascent/tech.ml.dataset           {:mvn/version "8.027"}

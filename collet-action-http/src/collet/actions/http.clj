@@ -205,7 +205,9 @@
       (some? rate) (assoc-in [:params ::rate-limiter] (rl/rate-limiter {:rate rate})))))
 
 
-(defmethod action/prep ::request
+(action/defaction ^:private prepare-request
+  {::action/type    ::request
+   ::action/multifn action/prep}
   [action-spec]
   (cond-> (attach-rate-limiter action-spec)
     (some #(contains? (:params action-spec) %) [:auth :basic-auth :headers])
@@ -254,27 +256,26 @@
     :headers headers)))
 
 
-(action/defaction action/action-fn
-                  ::oauth2
-                  "Obtain an OAuth2 access token"
-                  {:params-schema
-                   [:map
-                    [:url [:or :string [:vector :any]]]
-                    [:method {:optional true} [:enum :get :post]]
-                    [:client-id {:optional true} :string]
-                    [:client-secret {:optional true} :string]
-                    [:scope {:optional true} [:or :string [:vector :any]]]
-                    [:grant-type {:optional true} :string]
-                    [:auth-data {:optional true} :map]
-                    [:basic-auth {:optional true} [:tuple :string :string]]]
-                   :effects "network request"
-                   :notes ""
-                   :example
-                   {:name      :token
-                    :selectors {secret [:config :client-secret]}
-                    :params    {:url "https://example.test/token" :client-secret secret}}}
-                  [_]
-                  get-oauth2-token)
+(action/defaction oauth2
+  "Obtain an OAuth2 access token"
+  {::action/catalogue {:params-schema
+                       [:map
+                        [:url [:or :string [:vector :any]]]
+                        [:method {:optional true} [:enum :get :post]]
+                        [:client-id {:optional true} :string]
+                        [:client-secret {:optional true} :string]
+                        [:scope {:optional true} [:or :string [:vector :any]]]
+                        [:grant-type {:optional true} :string]
+                        [:auth-data {:optional true} :map]
+                        [:basic-auth {:optional true} [:tuple :string :string]]]
+                       :effects "network request"
+                       :notes ""
+                       :example
+                       {:name      :token
+                        :selectors {secret [:config :client-secret]}
+                        :params    {:url "https://example.test/token" :client-secret secret}}}}
+  [params]
+  (get-oauth2-token params))
 
 
 (def ^:private oauth-sessions (atom {}))
@@ -605,7 +606,36 @@
           (throw error))))))
 
 
-(defn request [options]
+(action/defaction request
+  "Fetch data from an HTTP service"
+  {::action/catalogue
+   {:params-schema
+    [:map
+     [:url [:or :string [:vector :any]]]
+     [:method {:optional true} [:enum :get :post :put :delete :head :options :trace]]
+     [:headers {:optional true} :map]
+     [:query-params {:optional true} :map]
+     [:unexceptional-status {:optional true} [:set :int]]
+     [:body {:optional true} :any]
+     [:keywordize {:optional true} :boolean]
+     [:as {:optional true} [:enum :json :auto :text :stream :byte-array]]
+     [:content-type {:optional true} [:enum :json]]
+     [:accept {:optional true} [:enum :json]]
+     [:rate {:optional true} number?]
+     [:auth {:optional true} :map]
+     [:pagination {:optional true} :map]
+     [:retry {:optional true} :map]
+     [:empty-body {:optional true} [:enum :nil :error]]
+     [:response-spec {:optional true} :any]
+     [:basic-auth {:optional true} [:tuple :string :string]]]
+    :effects "network; may write depending on method"
+    :notes
+    "HTTP returns a response map. Use top-level :return [:body] for the decoded records. Select credentials from configuration and pass :basic-auth [username password]; Collet encodes the UTF-8 Authorization header. A preview display limit does not restrict HTTP response size. Use :auth for managed OAuth2 and bearer/API-key/Basic authentication. Use :pagination for page, offset, cursor or next-link traversal. See HTTP pagination and polling in the action guide."
+    :example
+    {:name   :orders
+     :params {:url "https://example.test/orders?limit=20" :method :get :as :json}
+     :return [:body]}}}
+  [options]
   (if (some #(contains? options %) [:auth :pagination :retry :empty-body :response-spec])
     (try
       (when-not (m/validate request-params-spec options)
@@ -627,7 +657,26 @@
     (request options)))
 
 
-(defn poll [{:keys [poll] :as options}]
+(action/defaction poll
+  "Poll an HTTP endpoint until a response matches a condition"
+  {::action/catalogue {:params-schema
+                       [:map
+                        [:url [:or :string [:vector :any]]]
+                        [:poll
+                         [:map
+                          [:until [:vector :any]]
+                          [:fail-when {:optional true} [:vector :any]]
+                          [:interval-ms {:optional true} [:int {:min 1}]]
+                          [:deadline-ms {:optional true} [:int {:min 1}]]]]]
+                       :effects "network request"
+                       :notes
+                       "Uses the HTTP request options. The deadline covers all attempts and waits. Conditions read the full response map."
+                       :example
+                       {:name :wait
+                        :params
+                        {:url "https://example.test/job/1" :as :json :poll {:until [:= [:body :status] "done"]}}
+                        :return [:body]}}}
+  [{:keys [poll] :as options}]
   (let [{:keys [until fail-when interval-ms deadline-ms] :or {interval-ms 1000 deadline-ms 120000}} poll
         _ (when-not (and (conditions/valid-condition? until)
                          (or (nil? fail-when) (conditions/valid-condition? fail-when))
@@ -654,64 +703,6 @@
         (throw (failure "http-poll-timeout" "HTTP poll exceeded its deadline.")))
       (catch ExecutionException e (throw (.getCause e)))
       (finally (.cancel job true) (.shutdownNow executor)))))
-
-
-(action/defaction
- action/action-fn
- ::request
- "Fetch data from an HTTP service"
- {:params-schema
-  [:map
-   [:url [:or :string [:vector :any]]]
-   [:method {:optional true} [:enum :get :post :put :delete :head :options :trace]]
-   [:headers {:optional true} :map]
-   [:query-params {:optional true} :map]
-   [:unexceptional-status {:optional true} [:set :int]]
-   [:body {:optional true} :any]
-   [:keywordize {:optional true} :boolean]
-   [:as {:optional true} [:enum :json :auto :text :stream :byte-array]]
-   [:content-type {:optional true} [:enum :json]]
-   [:accept {:optional true} [:enum :json]]
-   [:rate {:optional true} number?]
-   [:auth {:optional true} :map]
-   [:pagination {:optional true} :map]
-   [:retry {:optional true} :map]
-   [:empty-body {:optional true} [:enum :nil :error]]
-   [:response-spec {:optional true} :any]
-   [:basic-auth {:optional true} [:tuple :string :string]]]
-  :effects "network; may write depending on method"
-  :notes
-  "HTTP returns a response map. Use top-level :return [:body] for the decoded records. Select credentials from configuration and pass :basic-auth [username password]; Collet encodes the UTF-8 Authorization header. A preview display limit does not restrict HTTP response size. Use :auth for managed OAuth2 and bearer/API-key/Basic authentication. Use :pagination for page, offset, cursor or next-link traversal. See HTTP pagination and polling in the action guide."
-  :example
-  {:name   :orders
-   :params {:url "https://example.test/orders?limit=20" :method :get :as :json}
-   :return [:body]}}
- [_]
- request)
-
-
-(action/defaction action/action-fn
-                  ::poll
-                  "Poll an HTTP endpoint until a response matches a condition"
-                  {:params-schema
-                   [:map
-                    [:url [:or :string [:vector :any]]]
-                    [:poll
-                     [:map
-                      [:until [:vector :any]]
-                      [:fail-when {:optional true} [:vector :any]]
-                      [:interval-ms {:optional true} [:int {:min 1}]]
-                      [:deadline-ms {:optional true} [:int {:min 1}]]]]]
-                   :effects "network request"
-                   :notes
-                   "Uses the HTTP request options. The deadline covers all attempts and waits. Conditions read the full response map."
-                   :example
-                   {:name :wait
-                    :params
-                    {:url "https://example.test/job/1" :as :json :poll {:until [:= [:body :status] "done"]}}
-                    :return [:body]}}
-                  [_]
-                  poll)
 
 
 (defmethod action/prep ::poll

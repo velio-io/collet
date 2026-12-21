@@ -7,7 +7,7 @@
   :catalogue            "collet/catalogue/collet-action-llm.edn"
   :catalogue-namespaces [collet.actions.llm]}
  :paths ["src"]
- :deps {org.clojure/clojure                 {:mvn/version "1.12.6"}
+ :deps {org.clojure/clojure                 {:mvn/version "1.12.8"}
         io.velio/collet-core                {:local/root "../collet-core"}
         com.cnuernber/charred               {:mvn/version "1.043"}
         metosin/malli                       {:mvn/version "0.20.3"}

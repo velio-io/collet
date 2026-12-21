@@ -278,11 +278,53 @@
                                  {:ambiguous? true}))))))))
 
 
-(defn query [options]
+(action/defaction query
+  "Execute SELECT, ASK, CONSTRUCT or DESCRIBE"
+  {::action/catalogue {:documentation "collet://docs/generic-actions"
+                       :params-schema
+                       [:map
+                        [:url :string]
+                        [:query [:or :string :map]]
+                        [:query-kind {:optional true} [:enum :select :ask :construct :describe]]
+                        [:as {:optional true} [:enum :rdf :clj :jsonld]]
+                        [:method {:optional true} [:enum :get :post]]
+                        [:auth {:optional true} :map]
+                        [:headers {:optional true} :map]
+                        [:timeout {:optional true} [:int {:min 1}]]
+                        [:retry {:optional true} :map]
+                        [:max-response-bytes {:optional true} [:int {:min 1}]]]
+                       :effects "network request"
+                       :notes
+                       "Flint EDN is primary. Raw query strings need :query-kind. JSON-LD requires a graph query. Update retries require :retry-safe? true."
+                       :example
+                       {:name :query :params {:url "https://example.test/sparql" :query {:ask [] :where []}}}}}
+  [options]
   (execute options :query))
 
 
-(defn update-graph [options]
+(action/defaction update-graph
+  "Execute one or ordered SPARQL updates"
+  {::action/type      ::update
+   ::action/catalogue {:documentation "collet://docs/generic-actions"
+                       :params-schema
+                       [:map
+                        [:url :string]
+                        [:update [:or :string :map [:vector {:min 1} :map]]]
+                        [:retry-safe? {:optional true} :boolean]
+                        [:auth {:optional true} :map]
+                        [:headers {:optional true} :map]
+                        [:timeout {:optional true} [:int {:min 1}]]
+                        [:retry {:optional true} :map]
+                        [:max-response-bytes {:optional true} [:int {:min 1}]]]
+                       :effects "network request; RDF store mutation"
+                       :notes
+                       "Flint EDN is primary. Raw query strings need :query-kind. JSON-LD requires a graph query. Update retries require :retry-safe? true."
+                       :example
+                       {:name :insert
+                        :params
+                        {:url    "https://example.test/sparql"
+                         :update {:insert-data [["<urn:s>" "<urn:p>" "hello"]]}}}}}
+  [options]
   (execute options :update))
 
 
@@ -294,71 +336,20 @@
       :collet/sensitive? true)))
 
 
-(action/defaction action/action-fn
-                  ::format
-                  "Validate and format Flint SPARQL data"
-                  {:documentation "collet://docs/generic-actions"
-                   :params-schema
-                   [:map
-                    [:query {:optional true} [:or :string :map]]
-                    [:query-kind {:optional true} [:enum :select :ask :construct :describe]]
-                    [:update {:optional true} [:or :string :map [:vector :map]]]
-                    [:pretty? {:optional true} :boolean]]
-                   :effects "none"
-                   :notes
-                   "Flint EDN is primary. Raw query strings need :query-kind. JSON-LD requires a graph query. Update retries require :retry-safe? true."
-                   :example
-                   {:name :render :params {:query {:select [?s] :where [[?s "<urn:label>" "hello"]]}}}}
-                  [_]
-                  format-statement)
-
-
-(action/defaction action/action-fn
-                  ::query
-                  "Execute SELECT, ASK, CONSTRUCT or DESCRIBE"
-                  {:documentation "collet://docs/generic-actions"
-                   :params-schema
-                   [:map
-                    [:url :string]
-                    [:query [:or :string :map]]
-                    [:query-kind {:optional true} [:enum :select :ask :construct :describe]]
-                    [:as {:optional true} [:enum :rdf :clj :jsonld]]
-                    [:method {:optional true} [:enum :get :post]]
-                    [:auth {:optional true} :map]
-                    [:headers {:optional true} :map]
-                    [:timeout {:optional true} [:int {:min 1}]]
-                    [:retry {:optional true} :map]
-                    [:max-response-bytes {:optional true} [:int {:min 1}]]]
-                   :effects "network request"
-                   :notes
-                   "Flint EDN is primary. Raw query strings need :query-kind. JSON-LD requires a graph query. Update retries require :retry-safe? true."
-                   :example
-                   {:name :query :params {:url "https://example.test/sparql" :query {:ask [] :where []}}}}
-                  [_]
-                  query)
-
-
-(action/defaction action/action-fn
-                  ::update
-                  "Execute one or ordered SPARQL updates"
-                  {:documentation "collet://docs/generic-actions"
-                   :params-schema
-                   [:map
-                    [:url :string]
-                    [:update [:or :string :map [:vector {:min 1} :map]]]
-                    [:retry-safe? {:optional true} :boolean]
-                    [:auth {:optional true} :map]
-                    [:headers {:optional true} :map]
-                    [:timeout {:optional true} [:int {:min 1}]]
-                    [:retry {:optional true} :map]
-                    [:max-response-bytes {:optional true} [:int {:min 1}]]]
-                   :effects "network request; RDF store mutation"
-                   :notes
-                   "Flint EDN is primary. Raw query strings need :query-kind. JSON-LD requires a graph query. Update retries require :retry-safe? true."
-                   :example
-                   {:name :insert
-                    :params
-                    {:url    "https://example.test/sparql"
-                     :update {:insert-data [["<urn:s>" "<urn:p>" "hello"]]}}}}
-                  [_]
-                  update-graph)
+(action/defaction format-action
+  "Validate and format Flint SPARQL data"
+  {::action/type      ::format
+   ::action/catalogue {:documentation "collet://docs/generic-actions"
+                       :params-schema
+                       [:map
+                        [:query {:optional true} [:or :string :map]]
+                        [:query-kind {:optional true} [:enum :select :ask :construct :describe]]
+                        [:update {:optional true} [:or :string :map [:vector :map]]]
+                        [:pretty? {:optional true} :boolean]]
+                       :effects "none"
+                       :notes
+                       "Flint EDN is primary. Raw query strings need :query-kind. JSON-LD requires a graph query. Update retries require :retry-safe? true."
+                       :example
+                       {:name :render :params {:query {:select [?s] :where [[?s "<urn:label>" "hello"]]}}}}}
+  [params]
+  (format-statement params))

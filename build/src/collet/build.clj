@@ -45,9 +45,11 @@
             initial    (set (map :fqn (filter #(get-in % [:deps-edn :collet/artifact :initial-release?]) missing)))
             initialize (fn [package]
                          (cond-> package
-                           (initial (:fqn package)) (assoc :version
-                                                      bootstrap-version :release?
-                                                      true)))]
+                           (initial (:fqn package))
+                           (assoc :version
+                             bootstrap-version
+                             :release?
+                             true)))]
         (cond
           (= (count missing) (count resolved))
           (update-vals resolved

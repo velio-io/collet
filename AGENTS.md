@@ -228,6 +228,36 @@ update that package's `:collet/artifact` map and its verification coverage.
 - Before reporting completion, review the full diff and rerun every command
   that supports the final claims.
 
+## Clojure Review and Pre-commit
+
+Use this checklist before signing off a Clojure review or committing a Clojure
+change. Check the diff and the affected callers, including package tests.
+
+- **Reachability.** Check new, moved, and replaced definitions for stale
+  helpers. Use clj-kondo with the root `.clj-kondo` config when available and
+  verify references across packages, tests, DSL forms, and registrations.
+  Check release compatibility before removing a public var.
+- **State and structure.** Pass schema and accumulator state explicitly. Keep
+  required mutation local to the operation or reducing instance that owns it.
+  Extract independent steps into named private functions. Use `letfn` for
+  closely related local recursion.
+- **Traversal.** Use `reduce` for explicit accumulation, transducers for
+  composed transforms, and `lazy-seq` or `iteration` for pull-based producers.
+  Check how often the consumer traverses or realizes its input. Keep one-shot
+  inputs on one cursor and consume lazy values within their resource lifetime.
+- **Interop and failure.** Recompile changed interop with
+  `*warn-on-reflection*` enabled and resolve warnings in the changed code.
+  When moving I/O between helpers, verify close, cleanup, and overwrite
+  behavior on failure as well as success.
+- **Macros and declarations.** Preserve Clojure signatures and DSL forms.
+  Read forms with evaluation disabled for static checks and look up attr-map
+  keys independently of formatting or key order.
+- **Performance.** For hot-path changes, compare before and after on the same
+  representative input and normal entry point with warmup and repeated runs.
+  Measure the resources affected by the change. Distinguish allocation from
+  peak heap and temporary staging from peak disk growth. Count source and
+  staging traversals separately when both matter.
+
 ## Release Rules
 
 - Kmono derives independent versions from landed conventional commits and

@@ -6,7 +6,7 @@
   :catalogue            "collet/catalogue/collet-action-jslt.edn"
   :catalogue-namespaces [collet.actions.jslt]}
  :paths ["src"]
- :deps {org.clojure/clojure         {:mvn/version "1.12.6"}
+ :deps {org.clojure/clojure         {:mvn/version "1.12.8"}
         io.velio/collet-core        {:local/root "../collet-core"}
         metosin/malli               {:mvn/version "0.20.3"}
         com.schibsted.spt.data/jslt {:mvn/version "0.1.15"}}

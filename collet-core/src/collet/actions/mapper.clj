@@ -20,8 +20,12 @@
 
 (defn- initial-state [input cat?]
   (if (utils/ds-seq? input)
-    (cond-> {:remaining (stream/rows input) :arrow-columns (:arrow-columns (meta input))}
-      (:rows-count (meta input)) (assoc :rows-count (:rows-count (meta input))))
+    (let [batches (seq input)
+          schema  (or (:arrow-columns (meta input)) (-> batches first meta :collet.arrow/external-schema))]
+      (with-meta
+        (cond-> {:remaining (stream/rows batches) :arrow-columns (:arrow-columns (meta input))}
+          (:rows-count (meta input)) (assoc :rows-count (:rows-count (meta input))))
+        {:collet.mapper/schema schema}))
     (let [dataset (if (and (sequential? input) (not (counted? input)))
                     (if cat? (sequence cat input) input)
                     (try (utils/make-dataset input {:cat? cat?}) (catch Exception _ input)))]
@@ -49,19 +53,19 @@
         :idx (inc (get state :idx -1))
         :collet.mapper/empty? (nil? rows)
         :next (boolean tail))
-      {::remaining tail})))
+      (assoc (meta state) ::remaining tail))))
 
 
-(action/defaction action/action-fn
-                  :mapper
-                  "Iterate over a sequence, exposing the current item"
-                  {:params-schema [:map [:sequence :any] [:cat? {:optional true} :boolean]]
-                   :effects "pure"
-                   :notes
-                   "Advances one row with one-row lookahead. File-backed batch inputs supply an exact total only when metadata contains it."
-                   :example {:name :mapper :selectors {rows [:inputs :load]} :params {:sequence rows}}}
-                  [_]
-                  map-sequence)
+(action/defaction mapper
+  "Iterate over a sequence, exposing the current item"
+  {::action/type      :mapper
+   ::action/catalogue {:params-schema [:map [:sequence :any] [:cat? {:optional true} :boolean]]
+                       :effects "pure"
+                       :notes
+                       "Advances one row with one-row lookahead. File-backed batch inputs supply an exact total only when metadata contains it."
+                       :example {:name :mapper :selectors {rows [:inputs :load]} :params {:sequence rows}}}}
+  [params prev-state]
+  (map-sequence params prev-state))
 
 
 (defmethod action/prep :mapper

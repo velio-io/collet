@@ -6,7 +6,7 @@
   :catalogue            "collet/catalogue/collet-action-http.edn"
   :catalogue-namespaces [collet.actions.http]}
  :paths ["src"]
- :deps {org.clojure/clojure   {:mvn/version "1.12.6"}
+ :deps {org.clojure/clojure   {:mvn/version "1.12.8"}
         io.velio/collet-core  {:local/root "../collet-core"}
         hato/hato             {:mvn/version "1.0.0"}
         com.cnuernber/charred {:mvn/version "1.043"}

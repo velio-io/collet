@@ -11,7 +11,7 @@
  :paths ["src" "resources"]
 
  :deps
- {org.clojure/clojure                  {:mvn/version "1.12.6"}
+ {org.clojure/clojure                  {:mvn/version "1.12.8"}
   org.datalevin/datalevin-embedded     {:mvn/version "1.2.11"}
   weavejester/dependency               {:mvn/version "1.0.1"}
   metosin/malli                        {:mvn/version "0.20.3"}

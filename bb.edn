@@ -1,5 +1,5 @@
 {:paths
- ["scripts"]
+ ["scripts" "build"]
 
  :tasks
  {:requires ([babashka.process :refer [shell]])
@@ -53,8 +53,8 @@
    :task (apply shell
                 (into [{:dir "dev/spikes/issue-45"}
                        "clojure" "-M:run:ducktape"]
-                      *command-line-args*)
-         )}
+                      *command-line-args*))}
+
 
   fmt:check
   {:doc        "Check formatting of Clojure code and EDN files"

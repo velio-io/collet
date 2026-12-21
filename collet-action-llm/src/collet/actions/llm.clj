@@ -14,24 +14,25 @@
    [org.apache.tika Tika]))
 
 
-(def ^{::action/catalogue
-       {:documentation "collet://docs/generic-actions"
-        :params-schema client/request-params-spec
-        :effects "network request; provider cost"
-        :notes
-        "One attempt by default. Explicit bounded retries; no streaming or automatic tool execution. SDK publication currently gates release."
-        :example
-        {:name :answer
-         :params
-         {:operation  :chat
-          :provider   :openai
-          :model      "configured-model"
-          :messages   [{:role :user :content "Hello"}]
-          :connection {:api-key "configured-key"}}
-         :return [:data]}}}
-     request
+(action/defaction request
   "Run a synchronous multi-provider LLM operation"
-  client/request)
+  {::action/catalogue
+   (assoc {:documentation "collet://docs/generic-actions"
+           :effects "network request; provider cost"
+           :notes
+           "One attempt by default. Explicit bounded retries; no streaming or automatic tool execution. SDK publication currently gates release."
+           :example
+           {:name :answer
+            :params
+            {:operation  :chat
+             :provider   :openai
+             :model      "configured-model"
+             :messages   [{:role :user :content "Hello"}]
+             :connection {:api-key "configured-key"}}
+            :return [:data]}}
+     :params-schema client/request-params-spec)}
+  [options]
+  (client/request options))
 
 
 (defmethod action/prep ::request
@@ -42,9 +43,6 @@
 (defmethod action/prep ::openai
   [spec]
   (assoc spec :collet/sensitive? true))
-
-
-(action/defaction ::request #'request)
 
 
 (defn question->msgs
@@ -359,35 +357,33 @@
       response)))
 
 
-(action/defaction action/action-fn
-                  ::openai
-                  "Ask an OpenAI-compatible model to transform or analyse data"
-                  {:params-schema
-                   [:map
-                    [:question :string]
-                    [:model :string]
-                    [:api-key :string]
-                    [:vars {:optional true} :map]
-                    [:images {:optional true} [:vector :any]]
-                    [:api-endpoint {:optional true} :string]
-                    [:organization {:optional true} :string]
-                    [:response-format {:optional true} :map]
-                    [:max-tokens {:optional true} :int]
-                    [:temperature {:optional true} number?]
-                    [:top-p {:optional true} number?]
-                    [:tools {:optional true} [:vector :any]]
-                    [:as {:optional true} [:enum :values]]]
-                   :effects "network request; provider cost; tools may have other effects"
-                   :notes ""
-                   :example
-                   {:name      :summarize
-                    :selectors {key [:config :api-key]}
-                    :params    {:question "Summarize this report" :model "configured-model" :api-key key}}}
-                  [_]
-                  (fn [params]
-                    (try (ask-openai params)
-                         (catch InterruptedException _
-                           (.interrupt (Thread/currentThread))
-                           (throw (InterruptedException. "LLM request interrupted.")))
-                         (catch Exception _
-                           (throw (ex-info "OpenAI action failed." {:code :llm/request-failed :collet/redact-params true}))))))
+(action/defaction openai
+  "Ask an OpenAI-compatible model to transform or analyse data"
+  {::action/catalogue {:params-schema
+                       [:map
+                        [:question :string]
+                        [:model :string]
+                        [:api-key :string]
+                        [:vars {:optional true} :map]
+                        [:images {:optional true} [:vector :any]]
+                        [:api-endpoint {:optional true} :string]
+                        [:organization {:optional true} :string]
+                        [:response-format {:optional true} :map]
+                        [:max-tokens {:optional true} :int]
+                        [:temperature {:optional true} number?]
+                        [:top-p {:optional true} number?]
+                        [:tools {:optional true} [:vector :any]]
+                        [:as {:optional true} [:enum :values]]]
+                       :effects "network request; provider cost; tools may have other effects"
+                       :notes ""
+                       :example
+                       {:name      :summarize
+                        :selectors {key [:config :api-key]}
+                        :params    {:question "Summarize this report" :model "configured-model" :api-key key}}}}
+  [params]
+  (try (ask-openai params)
+       (catch InterruptedException _
+         (.interrupt (Thread/currentThread))
+         (throw (InterruptedException. "LLM request interrupted.")))
+       (catch Exception _
+         (throw (ex-info "OpenAI action failed." {:code :llm/request-failed :collet/redact-params true})))))

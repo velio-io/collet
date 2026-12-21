@@ -6,7 +6,8 @@
   :catalogue            "collet/catalogue/collet-action-s3.edn"
   :catalogue-namespaces [collet.actions.s3]}
  :paths ["src"]
- :deps {org.clojure/clojure         {:mvn/version "1.12.6"}
+ :deps {org.clojure/clojure         {:mvn/version "1.12.8"}
+        org.clojure/core.async      {:mvn/version "1.8.741"}
         io.velio/collet-core        {:local/root "../collet-core"}
         io.velio/collet-action-file {:local/root "../collet-action-file"}
         diehard/diehard             {:mvn/version "0.12.1"}

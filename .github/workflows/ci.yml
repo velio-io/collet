@@ -9,7 +9,8 @@ permissions:
   contents: read
 
 env:
-  JAVA_VERSION: "25"
+  # Adoptium API SemVer for Temurin 25.0.5.1+2 (CVE-2026-114938).
+  JAVA_VERSION: "25.0.5+100000002.0.LTS"
 
 jobs:
   unit:
@@ -25,7 +26,7 @@ jobs:
           java-version: ${{ env.JAVA_VERSION }}
       - uses: DeLaGuardo/setup-clojure@13.4
         with:
-          cli: "1.12.5.1654"
+          cli: "1.12.7.1681"
           bb: "1.12.218"
       - uses: actions/setup-node@v4
         with:
@@ -53,7 +54,7 @@ jobs:
           java-version: ${{ env.JAVA_VERSION }}
       - uses: DeLaGuardo/setup-clojure@13.4
         with:
-          cli: "1.12.5.1654"
+          cli: "1.12.7.1681"
           bb: "1.12.218"
       - uses: actions/setup-node@v4
         with:
@@ -70,7 +71,8 @@ jobs:
       - run: bb test:integration
       - name: Build and start the application image
         run: |
-          docker build -f collet-app/Dockerfile -t collet-ci .
+          docker build --pull -f collet-app/Dockerfile -t collet-ci .
+          docker run --rm collet-ci java -version 2>&1 | grep -F 'Temurin-25.0.5.1+2'
           docker run --rm \
             -e PIPELINE_SPEC='{:name :ci :tasks []}' \
             -e PIPELINE_CONFIG='{}' \
@@ -89,7 +91,7 @@ jobs:
           java-version: ${{ env.JAVA_VERSION }}
       - uses: DeLaGuardo/setup-clojure@13.4
         with:
-          cli: "1.12.5.1654"
+          cli: "1.12.7.1681"
           bb: "1.12.218"
       - uses: actions/setup-node@v4
         with:

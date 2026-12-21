@@ -656,9 +656,14 @@ pinned dependency recipe for `io.velio/collet-action-s3` from MCP into `:deps`.
   `:endpoint-override` with `:protocol` (`:http` or `:https`), `:hostname` (string)
   and `:port` (integer).
 - `:bucket` and `:file-name`: destination bucket and object key.
-- `:input`: records, a local file path, or an input stream.
-- `:format`: `:json` or `:csv` for records; omit it for an existing binary file.
+- `:input`: records, a dataset, dataset batches, a local file path, or an input stream.
+- `:format`: `:json`, `:csv`, `:arrow`, or `:parquet` for tabular data. Omit it for an existing binary file.
 - `:csv-header?`: include column headers for CSV records.
+
+The sink stages the serialized object on local disk. For Collet batch handles,
+outputs larger than 16 MiB use multipart upload to bound the SDK's per-request
+buffer. Parts start at 16 MiB and grow only when needed to stay within the
+[S3 part limit](https://docs.aws.amazon.com/AmazonS3/latest/userguide/qfacts.html).
 
 The sink returns `{:bucket "…" :key "…" :etag "…"}`. `:etag` is included when
 the service returns an ETag, from `PutObject` or the completed multipart upload.
@@ -701,11 +706,11 @@ The endpoint is explicit; Collet does not infer account IDs or endpoints.
 ### Local file sink
 
 `:collet.actions.file/sink` Writes the input to a local file.
-The input data should be a collection of maps or a collection of sequential items.
+The sink accepts records, datasets, or a sequence of dataset batches.
 Options:
 
 - `:input` - the data to write
-- `:format` - the format of the file (`:json`, `:csv`, `:text`, `:bytes`, or `:edn`)
+- `:format` - the format of the file (`:json`, `:csv`, `:arrow`, `:parquet`, `:text`, `:bytes`, or `:edn`)
 - `:file-name` - the name of the file
 - `:csv-header?` - if true, the CSV file will have a header row
 
@@ -719,10 +724,18 @@ Options:
 ```
 
 The sink also accepts an existing local path, an input stream (closed after the
-copy), or an HTTP URL with optional `:request-options`. Explicit `:format :text`
+copy), or an HTTP(S) URL with optional `:request-options`. Explicit `:format :text`
 writes a literal string; `:bytes` writes a byte array, and `:edn` writes an EDN
-value. `:encoding` defaults to `"UTF-8"`. Existing destination files are replaced.
-The receipt remains `{:file-name ... :path ...}`.
+value. For datasets, EDN writes one vector of rows, and JSON writes one array of
+records. CSV writes the header once and aligns later batches by column name.
+Arrow IPC and Parquet require matching column names, order, and datatypes across
+batches. Decimal columns need a value in each batch, and later values must fit the
+first batch's precision and scale. Parquet uses ZSTD compression and a temporary
+Arrow IPC file during conversion. Supply a sequence of bounded-size datasets for
+large exports. `:encoding` defaults to `"UTF-8"` for text formats.
+The sink publishes the completed file after closing its staging output, then
+returns `{:file-name ... :path ...}`. Failed writes and HTTP responses outside
+the 2xx range leave an existing destination intact.
 
 ### File listing and reading
 
@@ -738,7 +751,8 @@ timestamps. `:limit` caps matching rows after filtering. S3 follows all pages,
 using `:page-size` from 1 to 1000 (default 1000), and does not make per-object
 metadata requests. Local listing accepts `:page-size` for compatibility; traversal
 has no storage pages. Local rows are sorted by path; S3 retains storage order.
-The complete matching metadata dataset is materialized in memory.
+The selected rows are materialized in memory. With a local `:limit`, traversal
+keeps at most that many matching candidates for the sorted result.
 
 Local columns are `:file-name`, `:path`, `:relative-path`, `:size-bytes`, and
 `:modified-at`. S3 columns are `:file-name`, `:path` (an S3 URI), `:bucket`, `:key`,
@@ -760,15 +774,26 @@ ETags are opaque values, including quotes, rather than content checksums.
 | `:as` | Result and options |
 | --- | --- |
 | `:memory` (default) | A byte array by default; `:format :text`, `:json`, or `:edn` returns decoded content. |
-| `:dataset` | A TMD dataset. Defaults to CSV; `:format :json` or `:edn` requires a sequence of records. |
+| `:dataset` | One in-memory TMD dataset. Supports `:csv`, `:json`, `:edn`, `:arrow`, and `:parquet`. JSON and EDN must contain a sequence of records. |
+| `:batches` | A replayable sequence of TMD datasets for Parquet only. Use a `.parquet` filename or key (any case) or set `:format :parquet`. |
 | `:file` | Streams to required `:destination`, returning `{:file-name ... :path ...}`. Existing files require `:overwrite? true`. |
 | `:stream` | An open `InputStream` owned by the caller. Closing an S3 stream also releases its client. |
 
-Text uses `:encoding "UTF-8"` by default. JSON and dataset keys are keywordized
-unless `:keywordize false`; CSV defaults to `:csv-header? true`. `:max-bytes`
-limits materialized reads and local copies as bytes arrive. Failed local copies
-clean their staging file and leave an existing destination intact. Materialized
-reads load the content into memory; use file or stream mode for large objects.
+Dataset reads infer the format from the local filename or S3 object key.
+The recognized suffixes are `.csv`, `.json`, `.edn`, `.arrow`, and `.parquet`,
+regardless of case. Explicit `:format` takes precedence. Unnamed inputs and unrecognized
+suffixes use CSV. CSV defaults to `:csv-header? true`.
+
+Text uses `:encoding "UTF-8"` by default. JSON keys and CSV, Arrow, and Parquet
+column names are keywordized unless `:keywordize false`. EDN reads one complete value
+and supports the built-in `#inst` and `#uuid` tags. `:max-bytes` limits source
+bytes for materialized reads, batch reads and local copies as bytes arrive.
+Use file or stream mode to transfer large objects with bounded memory.
+Failed local copies clean their staging file and leave an
+existing destination intact. Local publication uses an atomic replace when
+overwrite is enabled and a same-filesystem hard link otherwise. In `:dataset`
+mode, S3 and byte-limited Parquet reads stage the input in a temporary local
+file and remove it as soon as the dataset is ready.
 
 ```clojure
 {:name :rows :type :collet.actions.file/read
@@ -785,6 +810,75 @@ An open stream is not a durable task output. A following file sink consumes and
 closes it; when consuming it in custom code, use `with-open`. Inspection does not
 consume a stream for you.
 
+### Reading large Parquet files
+
+Use `:as :batches` to feed a sink directly. In an iterator task, put the read
+in `:setup` so it runs once and pass the result to `:mapper` as its `:sequence`.
+The mapper advances one row at a time across batch boundaries.
+
+```clojure
+{:name :export
+ :actions [{:name :load :type :collet.actions.file/read
+            :params {:path "./inbox/orders.parquet" :as :batches :batch-size 512}}
+           {:name :save :type :collet.actions.file/sink
+            :selectors {orders [:state :load]}
+            :params {:input orders :file-name "./orders.csv"
+                     :format :csv :csv-header? true}}]}
+```
+
+For example, this task reads S3 once and passes the mapper's rows to a
+downstream task that declares `:inputs [:orders]`.
+
+```clojure
+{:name :orders
+ :setup [{:name :load :type :collet.actions.s3/read
+          :selectors {creds [:config :aws]}
+          :params {:aws-creds creds :bucket "reports" :key "orders.parquet"
+                   :as :batches}}]
+ :actions [{:name :item :type :mapper
+            :selectors {orders [:state :load]}
+            :params {:sequence orders}}]
+ :iterator {:next [:true? [:$mapper/has-next-item]]}
+ :return [:state :item :current]}
+```
+
+Each traversal opens a new reader. Keep the local file available and unchanged
+throughout the task. S3 downloads the entire object once to local disk, then
+closes its response and client. Capped reads, non-seekable sources and local
+paths containing glob characters also use a temporary file. The task closes
+open readers and deletes any staged input even on early exit or failure. In
+standalone Clojure, wrap both the read and consumption in
+`collet.stream/with-resources` or call `((:collet/close (meta batches)))` in
+`finally`.
+
+For both file and S3 reads, `:batch-size` sets the maximum number of rows per
+Arrow batch in `:as :batches` mode. It accepts integers from 1 to 4096 and
+defaults to **256 rows**. Try a smaller value for wide rows. A larger value
+can reduce the number of batches for narrow rows but can also increase native
+memory use. The setting applies to this read only. It has no effect on
+`:as :dataset`, which loads the full result.
+
+Collet may split a wide Arrow batch into smaller datasets using an estimated
+8 MiB target. A single row can exceed that target. The JVM heap limit
+(`-Xmx`) is set at startup and excludes DuckDB and Arrow native buffers.
+Collecting all batches into a vector keeps the full result in memory.
+A valid Parquet file with no rows yields one zero-row dataset with its column
+names and types.
+
+When a task returns the batches, or a mapper returns its entire current row
+with `[:state :item :current]`, Collet uses the Parquet schema for the next
+task. This keeps the original column order, including columns that start with
+nulls or stay null throughout the file. With zero rows, the next task receives
+an empty sequence with the schema in its metadata. This keeps `:not-empty?`
+false and lets a CSV sink with `:csv-header? true` write just the header.
+If the mapper changes the row shape,
+Collet infers a new schema unless the task supplies `:arrow-columns`.
+
+Parquet sinks preserve UUIDs, timestamp precision, lists and structs from
+these batches. The [Arrow schema](arrow.md) restricts map keys and values to
+strings. You can read maps with other value types and transform them before
+writing a Parquet file or returning a retained result.
+
 ### Local file management and archives
 
 Every action below uses the `collet.actions.file` namespace. Paths are local to
@@ -795,7 +889,7 @@ unless `:overwrite? true` is provided.
 | --- | --- |
 | `stat` | `:path`; returns file receipt plus `:size-bytes`, ISO `:modified-at`, and `:type` (`:file`, `:directory`, `:symlink`). Missing paths fail. |
 | `exists?` | `:path`; boolean, checking the path itself, including dangling symlinks. |
-| `copy` | `:path`, `:destination`; directories require `:recursive? true`. Symlinks are rejected. Returns destination receipt. |
+| `copy` | `:path`, `:destination`. Directories require `:recursive? true`. The action stages the whole directory before publishing and rejects symlinks and special files. With `:overwrite? true`, the copy merges into an existing directory and preserves destination-only entries. Returns the destination receipt. |
 | `move` | `:path`, `:destination`; directories require `:recursive? true`. Returns destination receipt. |
 | `delete` | `:path`; returns whether removed. Nonempty directories require `:recursive? true`; links are removed without following them. |
 | `mkdir` | `:path`; creates parents and returns a directory receipt. Existing directories succeed. |
@@ -803,13 +897,14 @@ unless `:overwrite? true` is provided.
 | `temp-dir` | Optional `:folder`, `:prefix`; creates a unique directory and returns its receipt. |
 | `checksum` | `:path`, optional Java digest `:algorithm` (default `"SHA-256"`); returns `:path`, `:algorithm`, and hexadecimal `:checksum`. |
 | `zip` | `:path` (file or directory), `:destination`; uses relative entries, rejecting symlinks and destinations inside the source. |
-| `unzip` | `:path`, `:destination`; rejects absolute paths, traversal, and symlink destinations. Defaults to `:max-entries 10000`, `:max-bytes 1073741824` total expanded bytes. |
+| `unzip` | `:path`, `:destination`; rejects absolute paths, traversal, symlink destinations, and directory entries containing data. Defaults to `:max-entries 10000`, `:max-bytes 1073741824` total expanded bytes. |
 | `gzip` | `:path`, `:destination`; compresses one file. |
 | `gunzip` | `:path`, `:destination`; defaults to `:max-bytes 1073741824` expanded bytes. |
 
-Archive actions return destination receipts. A failed ZIP extraction can leave
-earlier completed entries; each individual output is staged before replacement.
-Remove temporary files and directories explicitly when finished.
+Archive actions return destination receipts. ZIP extraction checks the entry
+limit before writing files. Each output is staged before publication, and a
+failure during extraction can leave earlier completed entries. Remove temporary
+files and directories explicitly when finished.
 
 ### S3 and R2 object management
 
@@ -821,13 +916,16 @@ They support the same explicit R2 endpoint configuration as the existing sink.
 | `stat` | `HeadObject` metadata, including size, modification time, opaque ETag, content type, and custom metadata when present. Missing objects fail. |
 | `exists?` | Returns false only for not-found; permission and transport errors propagate. |
 | `copy` | Required `:destination-key`, optional `:destination-bucket` (defaults to source), and `:overwrite?` (false). Server-side copy up to 5 GB, conditioned on the observed source ETag. |
-| `move` | Copy followed by source deletion. On deletion failure, exception data contains `:copied`, `:source`, and `:source-retained true`. |
+| `move` | Copy followed by deletion conditioned on the original source ETag. On deletion failure, exception data contains `:copied`, `:source`, and `:source-retained true`. An ETag conflict adds `:source-changed? true`. |
 | `delete` | Deletes the exact key, never a prefix. Returns `{:bucket ... :key ...}`; missing keys are idempotent. |
 
-Copy/move return `{:bucket ... :key ... :etag ...}` when an ETag is available.
-Destination existence checks are best effort under concurrent writes, and moves
-are not atomic. S3 sink serialization supports the same new text/bytes/EDN formats
-as the local sink. Uploads use unique temporary staging paths and clean up on
+Successful copies and moves return `{:bucket ... :key ... :etag ...}`.
+Destination existence checks are best effort under concurrent writes. A move
+requires the destination ETag before attempting the conditional delete. The endpoint must
+support conditional DeleteObject. The move action rejects Cloudflare R2
+endpoints, whose S3 compatibility docs do not list this condition. The S3 sink
+uses the local sink formats, including Arrow IPC, Parquet, text, bytes, and EDN.
+Uploads use unique temporary staging paths and clean up on
 success or failure, preserving source files even when their path equals the key.
 
 For a remote image workflow, see the [Dash image analyzer](./dash-image-analysis.md).

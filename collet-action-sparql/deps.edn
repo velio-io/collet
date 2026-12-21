@@ -7,7 +7,7 @@
   :catalogue            "collet/catalogue/collet-action-sparql.edn"
   :catalogue-namespaces [collet.actions.sparql]}
  :paths ["src"]
- :deps {org.clojure/clojure                  {:mvn/version "1.12.6"}
+ :deps {org.clojure/clojure                  {:mvn/version "1.12.8"}
         io.velio/collet-core                 {:local/root "../collet-core"}
         io.velio/collet-action-http          {:local/root "../collet-action-http"}
         com.cnuernber/charred                {:mvn/version "1.043"}

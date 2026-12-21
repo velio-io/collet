@@ -74,12 +74,19 @@ Package selectors are directory names such as `collet-core`,
 `clojure -M:test` remains useful while developing one module; the table above is the
 supported repository orchestration contract.
 
-Action catalogue entries come from `action/defaction` registrations in the
-package's `:catalogue-namespaces`. Use the handler Var's docstring and Malli
-schema when they describe the public action. A registration method can provide
-its own authoring contract for prepared actions or different DSL input shapes.
-Store examples as EDN maps with the action type supplied by the generator. The
-build generates catalogue resources for the package and Workbench JARs.
+`action/defaction` accepts the same declaration as `defn` and registers the
+function under its qualified name as a keyword. Supply `::action/type` in the
+attribute map to use a different action type. Use `::action/multifn` for a
+lifecycle hook such as `action/prep`. With `::action/factory? true`, the
+function receives the action spec and returns the runtime handler.
+
+The build reads the function Var's docstring, Malli schema, and
+`::action/catalogue` metadata in the package's `:catalogue-namespaces`.
+Registrations with `::action/catalogue` supply one entry per action type.
+The macro preserves literal catalogue maps as EDN data. Use an expression
+such as `(assoc {...} :params-schema schema)` to compute a catalogue map.
+The generator adds the action type to each example and writes the catalogue
+resources for the package and Workbench JARs.
 
 Always invoke the formatter through `bb fmt:check` or `bb fmt:fix`. This uses
 the pinned Clojure formatter even on macOS, where `/usr/bin/zprint` is an

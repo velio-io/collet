@@ -4,25 +4,25 @@
    [clojure.string :as string]
    [collet.arrow :as arrow]
    [collet.durable :as durable]
-   [collet.stream :as stream])
+   [collet.stream :as stream]
+   [tech.v3.dataset :as ds]
+   [tech.v3.dataset.protocols :as ds-proto])
   (:import
-   [java.io BufferedReader BufferedWriter InputStreamReader OutputStream OutputStreamWriter
-            PushbackReader]
+   [java.io BufferedReader BufferedWriter InputStreamReader OutputStream OutputStreamWriter PushbackReader]
    [java.lang AutoCloseable]
    [java.nio.channels FileChannel]
    [java.nio.charset StandardCharsets]
-   [java.nio.file FileVisitResult SimpleFileVisitor Files LinkOption OpenOption Path Paths StandardCopyOption
-                  StandardOpenOption]
+   [java.nio.file FileVisitResult SimpleFileVisitor Files LinkOption OpenOption Path Paths StandardCopyOption StandardOpenOption]
    [java.nio.file.attribute FileAttribute]
    [java.security DigestInputStream DigestOutputStream MessageDigest]
-   [java.sql DriverManager]
-   [java.time Duration Instant LocalDate LocalDateTime LocalTime]
-   [java.util Base64 HexFormat UUID Properties]
+   [java.sql Array Blob Connection DriverManager PreparedStatement ResultSetMetaData Statement Timestamp]
+   [java.time Duration Instant LocalDate LocalDateTime LocalTime OffsetDateTime]
+   [java.util Base64 HexFormat LinkedHashMap Map UUID Properties]
    [java.util.regex Pattern]
    [org.apache.arrow.c ArrowArrayStream Data]
    [org.apache.arrow.memory RootAllocator]
    [org.apache.arrow.vector.ipc ArrowFileReader]
-   [org.duckdb DuckDBConnection DuckDBResultSet]))
+   [org.duckdb DuckDBConnection DuckDBResultSet DuckDBStruct]))
 
 
 (def ^:private arrow-batch-size 4096)
@@ -124,15 +124,15 @@
 (defn- delete-tree!
   [^Path path]
   (when (exists? path)
-    (Files/walkFileTree path
-                        (proxy [SimpleFileVisitor] []
-                          (visitFile [file _]
-                            (Files/deleteIfExists file)
-                            FileVisitResult/CONTINUE)
-                          (postVisitDirectory [directory error]
-                            (when error (throw error))
-                            (Files/deleteIfExists directory)
-                            FileVisitResult/CONTINUE)))))
+    (let [visitor (proxy [SimpleFileVisitor] []
+                    (visitFile [file _]
+                      (Files/deleteIfExists file)
+                      FileVisitResult/CONTINUE)
+                    (postVisitDirectory [directory error]
+                      (when error (throw error))
+                      (Files/deleteIfExists directory)
+                      FileVisitResult/CONTINUE))]
+      (Files/walkFileTree path visitor))))
 
 
 (defn- scalar-error!
@@ -143,9 +143,7 @@
         (pr-str path)
         ".")
    {:path       path
-    :value-type (some-> value
-                        class
-                        .getName)}))
+    :value-type (some-> value class .getName)}))
 
 
 (defn- portable-scalar
@@ -392,26 +390,132 @@
               (arrow/read-arrow-record-batches source schema)))))
 
 
-(defn- write-parquet!
-  [^Path source ^Path target]
-  (with-open [allocator  (RootAllocator.)
-              channel    (->> (into-array OpenOption [StandardOpenOption/READ])
-                              (FileChannel/open source))
-              reader     (ArrowFileReader. channel allocator)
-              stream     (ArrowArrayStream/allocateNew allocator)
-              connection (DriverManager/getConnection "jdbc:duckdb:")]
-    (Data/exportArrayStream allocator reader stream)
-    (.registerArrowStream ^DuckDBConnection connection "input" stream)
-    (with-open [statement (.createStatement connection)]
-      (.execute statement "SET threads=1")
-      (.execute statement "SET preserve_insertion_order=false")
-      (.execute statement "SET memory_limit='128MB'")
-      (.execute statement
-                (str "COPY input TO "
-                     (sql-literal target)
-                     " (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE_BYTES '8MB')"))))
+(defn- configure-duckdb!
+  ([statement]
+   (configure-duckdb! statement "128MB"))
+  ([^Statement statement memory-limit]
+   (.execute statement "SET threads=1")
+   (.execute statement (str "SET memory_limit='" memory-limit "'"))))
+
+
+(defn- streaming-duckdb ^Connection []
+  (DriverManager/getConnection "jdbc:duckdb:" (doto (Properties.) (.setProperty "jdbc_stream_results" "true"))))
+
+
+(defn arrow-ipc->parquet!
+  "Convert an Arrow IPC file into a standalone ZSTD Parquet file."
+  ([source target]
+   (arrow-ipc->parquet! source target true))
+  ([^Path source ^Path target preserve-order?]
+   (with-open [allocator  (RootAllocator.)
+               channel    (->> (into-array OpenOption [StandardOpenOption/READ])
+                               (FileChannel/open source))
+               reader     (ArrowFileReader. channel allocator)
+               stream     (ArrowArrayStream/allocateNew allocator)
+               connection (DriverManager/getConnection "jdbc:duckdb:")]
+     (Data/exportArrayStream allocator reader stream)
+     (.registerArrowStream ^DuckDBConnection connection "input" stream)
+     (with-open [statement (.createStatement connection)]
+       ;; Ordered COPY cannot use a byte target. Use DuckDB's smallest row group
+       ;; and leave space for the input vectors and compression of wide columns.
+       (configure-duckdb! statement (if preserve-order? "192MB" "128MB"))
+       (when-not preserve-order?
+         (.execute statement "SET preserve_insertion_order=false"))
+       (.execute statement
+                 (str "COPY input TO "
+                      (sql-literal target)
+                      " (FORMAT PARQUET, COMPRESSION ZSTD, "
+                      (if preserve-order? "ROW_GROUP_SIZE 2048" "ROW_GROUP_SIZE_BYTES '8MB'")
+                      ")"))))
+   target))
+
+
+(defn- write-parquet! [source target]
+  (arrow-ipc->parquet! source target false)
   (force-file! target)
   target)
+
+
+(def ^:private parquet-datatypes
+  {"BOOLEAN"                  :boolean
+   "TINYINT"                  :int8
+   "SMALLINT"                 :int16
+   "INTEGER"                  :int32
+   "BIGINT"                   :int64
+   "UTINYINT"                 :uint8
+   "USMALLINT"                :uint16
+   "UINTEGER"                 :uint32
+   "FLOAT"                    :float32
+   "DOUBLE"                   :float64
+   "VARCHAR"                  :string
+   "DATE"                     :packed-local-date
+   "TIME"                     :packed-local-time
+   "TIMESTAMP"                :packed-local-date-time
+   "TIMESTAMP WITH TIME ZONE" :packed-instant})
+
+
+(defn- parquet-value [key-fn value]
+  (cond
+    (instance? Timestamp value)
+    (.toLocalDateTime ^Timestamp value)
+
+    (instance? OffsetDateTime value)
+    (.toInstant ^OffsetDateTime value)
+
+    (instance? DuckDBStruct value)
+    (into {}
+          (map (fn [[k v]]
+                 [(key-fn k) (parquet-value key-fn v)]))
+          (.getMap ^DuckDBStruct value))
+
+    (instance? Map value)
+    (into {}
+          (map (fn [[k v]]
+                 [(parquet-value key-fn k) (parquet-value key-fn v)]))
+          value)
+
+    (instance? Array value)
+    (try (mapv #(parquet-value key-fn %) (.getArray ^Array value))
+         (finally (.free ^Array value)))
+
+    (instance? Blob value)
+    (try (.getBytes ^Blob value 1 (Math/toIntExact (.length ^Blob value)))
+         (finally (.free ^Blob value)))
+
+    :else value))
+
+
+(defn- parquet-layout [^ResultSetMetaData metadata key-fn datatypes]
+  (let [indexes (range 1 (inc (.getColumnCount metadata)))
+        columns (mapv #(key-fn (.getColumnLabel metadata (int %))) indexes)
+        parsers (map (fn [index]
+                       (let [type (.getColumnTypeName metadata (int index))]
+                         (if (string/starts-with? type "DECIMAL(") :decimal (get datatypes type :object))))
+                     indexes)]
+    [columns {:parser-fn (zipmap columns parsers)}]))
+
+
+(defn read-parquet-dataset
+  "Read a local Parquet file into a typed TMD dataset without requiring Collet artifact metadata."
+  [^Path path key-fn]
+  (with-open [connection (streaming-duckdb)
+              settings   (.createStatement connection)
+              statement  (.prepareStatement connection "SELECT * FROM read_parquet(?)")]
+    (configure-duckdb! settings)
+    (.setString statement 1 (str path))
+    (with-open [result (.executeQuery statement)]
+      (let [[columns options] (parquet-layout (.getMetaData result) key-fn parquet-datatypes)
+            parser            (ds/dataset-parser options)
+            row               (LinkedHashMap.)]
+        (while (.next result)
+          (dotimes [index (count columns)]
+            (.put row (nth columns index) (parquet-value key-fn (.getObject result (int (inc index))))))
+          (ds-proto/add-row parser row))
+        (if (pos? (count parser))
+          @parser
+          (do (doseq [column columns]
+                (.put row column []))
+              (ds/->dataset row options)))))))
 
 
 (defn- part-path [^Path directory index]
@@ -676,31 +780,70 @@
           :version     (:collet.scalar/version envelope)})))))
 
 
-(defn- open-part
-  [data-path artifact]
-  (let [connection (DriverManager/getConnection "jdbc:duckdb:" (doto (Properties.) (.setProperty "jdbc_stream_results" "true")))
-        statement  (.createStatement connection)
-        _          (.execute statement "SET threads=1")
-        _          (.execute statement "SET memory_limit='128MB'")
-        result-set ^DuckDBResultSet
-                   (.executeQuery statement
-                                  (str "SELECT * FROM read_parquet(" (sql-literal data-path) ")"))
-        allocator  (RootAllocator.)
-        reader     (.arrowExportStream result-set
-                                       allocator
-                                       (int (if-let [width (:artifact/max-row-bytes artifact)]
-                                              (max 1 (min arrow-batch-size (quot stream/byte-target width)))
-                                              1)))
-        close!     (fn []
-                     (doseq [closeable [reader result-set statement connection allocator]]
-                       (try
-                         (.close ^AutoCloseable closeable)
-                         (catch Throwable _ nil))))]
+(defn- open-parquet
+  "Transfer the cursor to the Arrow reader, unwinding partial opens in reverse order."
+  [path batch-size read-batches]
+  (let [resources (atom ())
+        own!      (fn [resource] (swap! resources conj resource) resource)
+        close!    (fn []
+                    (doseq [^AutoCloseable resource (first (reset-vals! resources nil))]
+                      (try (.close resource) (catch Throwable _ nil))))]
     (try
-      (arrow/reader->dataset-seq reader (:artifact/schema artifact) close!)
+      (let [^Connection connection       (own! (streaming-duckdb))
+            _ (with-open [settings (.createStatement connection)]
+                (configure-duckdb! settings)
+                ;; Carry the arrow.uuid extension through structs, lists and maps.
+                (.execute settings "SET arrow_lossless_conversion=true")
+                ;; A small queue limits read-ahead before Arrow sees the first wide batch.
+                (.execute settings "SET streaming_buffer_size='32KB'"))
+            ^PreparedStatement statement (own! (.prepareStatement connection "SELECT * FROM read_parquet(?)"))
+            _ (.setString statement 1 (str path))
+            ^DuckDBResultSet result      (own! (.executeQuery statement))
+            ^RootAllocator allocator     (own! (RootAllocator.))
+            reader                       (own! (.arrowExportStream result allocator (int batch-size)))]
+        (read-batches reader (.getMetaData result) close!))
       (catch Throwable error
         (close!)
         (throw error)))))
+
+
+(def default-parquet-batch-size 256)
+
+
+(defn check-parquet-batch-size!
+  "Validate the external Parquet row limit before fetching or staging the input."
+  [batch-size]
+  (when-not (and (pos-int? batch-size) (<= batch-size stream/row-limit))
+    (throw (ex-info (str ":batch-size must be an integer from 1 to " stream/row-limit ".")
+                    {:batch-size batch-size}))))
+
+
+(defn open-parquet-batches
+  "Open a local Parquet cursor without a Collet manifest. Batch size is in rows."
+  ([path key-fn]
+   (open-parquet-batches path key-fn default-parquet-batch-size))
+  ([path key-fn batch-size]
+   ;; Limit native export before detaching columns. Slicing a wide result later
+   ;; cannot reduce the memory already allocated by the Arrow reader.
+   (check-parquet-batch-size! batch-size)
+   (open-parquet path
+                 batch-size
+                 (fn [reader metadata close!]
+                   (let [[columns options] (parquet-layout metadata key-fn (assoc parquet-datatypes "UUID" :uuid))]
+                     (arrow/reader->external-batches reader columns key-fn options close!))))))
+
+
+(defn- open-part [data-path artifact]
+  ;; Exporting each wide part in one Arrow batch can accumulate native memory
+  ;; across readers. Aim for half the write target when scanning split artifacts.
+  (let [target     (if (:artifact/parts artifact) (quot stream/byte-target 2) stream/byte-target)
+        batch-size (if-let [width (:artifact/max-row-bytes artifact)]
+                     (max 1 (min arrow-batch-size (quot target width)))
+                     1)]
+    (open-parquet data-path
+                  batch-size
+                  (fn [reader _ close!]
+                    (arrow/reader->dataset-seq reader (:artifact/schema artifact) close!)))))
 
 
 (defn read-artifact

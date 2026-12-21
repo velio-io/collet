@@ -60,20 +60,19 @@
         (assoc-in [:params ::appender] appender))))
 
 
-(action/defaction action/action-fn
-                  ::enqueue
-                  "Append records to a persistent queue"
-                  {:params-schema
-                   [:map
-                    [:input :any]
-                    [:queue-name :keyword]
-                    [:queue-path {:optional true} :string]
-                    [:roll-cycle {:optional true} :keyword]]
-                   :effects "filesystem write; opens queue during preparation"
-                   :notes ""
-                   :example {:name :enqueue :params {:input [{:total 10}] :queue-name :totals}}}
-                  [_]
-                  write-into-queue)
+(action/defaction enqueue
+  "Append records to a persistent queue"
+  {::action/catalogue {:params-schema
+                       [:map
+                        [:input :any]
+                        [:queue-name :keyword]
+                        [:queue-path {:optional true} :string]
+                        [:roll-cycle {:optional true} :keyword]]
+                       :effects "filesystem write; opens queue during preparation"
+                       :notes ""
+                       :example {:name :enqueue :params {:input [{:total 10}] :queue-name :totals}}}}
+  [params]
+  (write-into-queue params))
 
 
 (defmethod action/prep ::enqueue

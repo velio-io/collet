@@ -10,8 +10,9 @@
    [tech.v3.dataset :as ds]
    [weavejester.dependency :as dep])
   (:import
-   [clojure.lang IDeref ILookup]
-   [java.io File]
+   [clojure.lang ExceptionInfo IDeref ILookup RT]
+   [java.io Closeable File]
+   [java.util UUID]
    [java.util.concurrent ExecutorService Executors Future FutureTask TimeUnit]))
 
 
@@ -99,9 +100,9 @@
       (if batches?
         (doseq [batch data
                 :when (nonempty-batch? batch)]
-          (doseq [rows (stream/chunks (clojure.lang.RT/iter (logical-rows batch schema)) stream/row-limit)]
+          (doseq [rows (stream/chunks (RT/iter (logical-rows batch schema)) stream/row-limit)]
             (arrow/write writer rows)))
-        (doseq [batch (stream/chunks (clojure.lang.RT/iter data) stream/row-limit)
+        (doseq [batch (stream/chunks (RT/iter data) stream/row-limit)
                 :when (nonempty-batch? batch)]
           (arrow/write writer batch))))
     (ArrowTaskResult. task-name schema file)))
@@ -506,6 +507,7 @@
   [data schema-override]
   (or schema-override
       (-> data meta :arrow-columns)
+      (-> data meta :ds-seq)
       (ds/dataset? data)
       (let [sampled-item (first (drop-while nil? (take 200 data)))]
         (or (ds/dataset? sampled-item)
@@ -519,8 +521,9 @@
 
 
 (defn- stream-output!
-  "Reduce rows once. Infer from the first bounded buffer, then reuse the Arrow writer."
-  [task-name schema-override consume]
+  "Reduce rows once. Prefer the schema discovered when the source cursor opens,
+  even when no rows are emitted. Infer only when no schema is available."
+  [task-name schema-override source-schema consume]
   (let [file   (delay (File/createTempFile (str "collet-" (name task-name)) ".arrow"))
         schema (volatile! schema-override)
         writer (volatile! nil)
@@ -529,7 +532,11 @@
         bytes  (volatile! 0)
         flush! (fn []
                  (when-not @writer
-                   (when-not @schema (vreset! schema (arrow/infer-schema! @buffer)))
+                   (when-not @schema
+                     (vreset! schema
+                              (or (some-> source-schema
+                                          deref)
+                                  (arrow/infer-schema! @buffer))))
                    (vreset! writer (arrow/make-writer @file @schema)))
                  (when (seq @buffer) (arrow/write @writer @buffer))
                  (vreset! buffer [])
@@ -550,11 +557,13 @@
     (try
       (try
         (consume accept)
-        (if (= :dataset @mode)
+        (if (or (= :dataset @mode)
+                (some-> source-schema
+                        deref))
           (do (flush!)
               {:output/kind :dataset :output/file @file :output/schema @schema})
           {:output/kind :scalar :output/value @buffer})
-        (finally (when @writer (.close ^java.io.Closeable @writer))))
+        (finally (when @writer (.close ^Closeable @writer))))
       (catch Throwable t (when (realized? file) (.delete ^File @file)) (throw t)))))
 
 
@@ -581,6 +590,7 @@
   (let [spec (:spec task)]
     (stream-output! (:name task)
                     (:arrow-columns spec)
+                    (:collet.mapper/schema (meta result))
                     (fn [accept]
                       (reduce (fn [index item]
                                 (cond
@@ -593,18 +603,23 @@
 
 
 (defn- write-dataset-output! [task-name data schema-override]
-  (let [batched? (or (ds/dataset? data) (utils/ds-seq? data) (record-batch? (first data)))
-        batches  (if (ds/dataset? data) [data] data)
-        schema   (or schema-override (:arrow-columns (meta data)))
-        output   (stream-output! task-name
-                                 schema
-                                 (fn [accept]
-                                   (if batched?
-                                     (reduce (fn [_ batch]
-                                               (reduce accept nil (logical-rows batch schema)))
-                                             nil
-                                             batches)
-                                     (reduce accept nil data))))]
+  (let [batched?      (or (ds/dataset? data) (utils/ds-seq? data) (record-batch? (first data)))
+        batches       (if (ds/dataset? data) [data] data)
+        schema        (or schema-override (:arrow-columns (meta data)))
+        source-schema (volatile! nil)
+        output        (stream-output! task-name
+                                      schema
+                                      source-schema
+                                      (fn [accept]
+                                        (if batched?
+                                          (reduce (fn [first? batch]
+                                                    (when first?
+                                                      (vreset! source-schema (-> batch meta :collet.arrow/external-schema)))
+                                                    (reduce accept nil (logical-rows batch schema))
+                                                    false)
+                                                  true
+                                                  batches)
+                                          (reduce accept nil data))))]
     (when-not (= :dataset (:output/kind output))
       (non-durable-output! "A retained record dataset needs an explicit :arrow-columns schema." {:task task-name}))
     output))
@@ -612,7 +627,7 @@
 
 (defn- format-sequence-output
   [runtime task result]
-  (let [result             (if (:iteration (meta result)) (iterator-seq (clojure.lang.RT/iter result)) result)
+  (let [result             (if (:iteration (meta result)) (iterator-seq (RT/iter result)) result)
         sequential-result? (sequential? result)
         state-format       (:state-format task)
         formatted          (cond
@@ -669,7 +684,7 @@
            (or (:keep-state task) (has-dependants? (:name task) (:graph runtime))))
       (retained-iterator-output task result)
       :else (format-sequence-output runtime task result))
-    (catch clojure.lang.ExceptionInfo e
+    (catch ExceptionInfo e
       (if (= :collet.error/arrow-invalid-value (:collet.error/type (ex-data e)))
         (let [spec   (:spec task)
               path   (:return spec)
@@ -690,7 +705,7 @@
                                       result)]
     (try
       (let [publication (when (#{:dataset :scalar} (:output/kind output))
-                          (artifact/publish-output! artifact-dir (java.util.UUID/randomUUID) (java.util.UUID/randomUUID) output))]
+                          (artifact/publish-output! artifact-dir (UUID/randomUUID) (UUID/randomUUID) output))]
         (cond-> {:artifact-dir   artifact-dir
                  :readers        (atom [])
                  :representation (if (= :dataset (:output/kind output)) "dataset-batches" "value")}

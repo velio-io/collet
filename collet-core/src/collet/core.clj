@@ -491,6 +491,28 @@
     {:error/message "should be an instance of Task"}}))
 
 
+(defn- task-iteration [context step next-iteration extract-data path]
+  ;; Only an exact mapper row selection can inherit the source columns.
+  (let [mapper (when (and (vector? path)
+                          (= 3 (count path))
+                          (= :state (first path))
+                          (= :current (peek path)))
+                 (second path))
+        schema (when mapper (volatile! nil))
+        trace  (ml/local-context)
+        emit?  (fn [ctx]
+                 ;; The first step also runs for an empty source.
+                 (when (and schema (nil? @schema))
+                   (vreset! schema (-> ctx :state (get mapper) meta :collet.mapper/schema)))
+                 (not (:collet.mapper/empty? ctx)))]
+    (-> (iteration (fn [ctx] (ml/with-context trace (step ctx)))
+                   :initk context
+                   :somef emit?
+                   :vf extract-data
+                   :kf next-iteration)
+        (with-meta {:iteration true :collet.mapper/schema schema}))))
+
+
 (defn executable-task
   "Assemble a task from its prepared plan and executable setup and action chains."
   [eval-context task setup-actions task-actions]
@@ -576,17 +598,9 @@
                        (some? iterator)
                        (let [next-iteration (next-fn iterator)]
                          (fn [context]
-                           ;; run actions to set up the task
                            (let [context' (cond->> context
-                                            (seq setup-actions) (execute-actions
-                                                                 setup-actions))]
-                             (let [trace (ml/local-context)]
-                               (-> (iteration (fn [ctx] (ml/with-context trace (task-exec-fn ctx)))
-                                              :initk context'
-                                              :somef (complement :collet.mapper/empty?)
-                                              :vf extract-data
-                                              :kf next-iteration)
-                                   (with-meta {:iteration true}))))))
+                                            (seq setup-actions) (execute-actions setup-actions))]
+                             (task-iteration context' task-exec-fn next-iteration extract-data (:return task)))))
 
                        :otherwise
                        (fn [context]

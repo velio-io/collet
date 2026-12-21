@@ -33,9 +33,10 @@
   (let [registered (set namespaces)
         entries    (for [multifn       [action/action-fn action/prep action/expand]
                          [type method] (methods multifn)
-                         :let          [{::action/keys [handler namespace contract]} (meta method)]
-                         :when         (registered namespace)]
-                     (descriptor coordinate type namespace (or (meta handler) contract)))
+                         :let          [{::action/keys [handler namespace]} (meta method)
+                                        contract (meta handler)]
+                         :when         (and (registered namespace) (contains? contract ::action/catalogue))]
+                     (descriptor coordinate type namespace contract))
         text       (pr-str (vec (sort-by :type entries)))]
     (when (or (empty? entries) (not (apply distinct? (map :type entries))))
       (throw (ex-info "Expected generated catalogue entries with unique action types" {:package coordinate})))

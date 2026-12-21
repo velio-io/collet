@@ -6,7 +6,7 @@
   :catalogue            "collet/catalogue/collet-action-queue.edn"
   :catalogue-namespaces [collet.actions.queue]}
  :paths ["src"]
- :deps {org.clojure/clojure         {:mvn/version "1.12.6"}
+ :deps {org.clojure/clojure         {:mvn/version "1.12.8"}
         io.velio/collet-core        {:local/root "../collet-core"}
         techascent/tech.ml.dataset  {:mvn/version "8.027"}
         io.zalky/cues               {:mvn/version "0.2.1"

@@ -185,24 +185,23 @@
     {:svg-file-path svg-file-path}))
 
 
-(action/defaction action/action-fn
-                  ::sink
-                  "Render a Vega or Vega-Lite chart"
-                  {:params-schema
-                   [:or
-                    [:map [:vega-lite-spec :map] [:svg-file-path :string]]
-                    [:map [:vega-spec :map] [:svg-file-path :string]]]
-                   :effects "filesystem write"
-                   :notes
-                   "Vega and Vega-Lite schemas require runtime validation; see the action guide for output configuration."
-                   :example
-                   {:name :chart
-                    :params
-                    {:vega-lite-spec
-                     {:$schema  "https://vega.github.io/schema/vega-lite/v5.json"
-                      :data     {:values [{:x 1 :y 2}]}
-                      :mark     "point"
-                      :encoding {:x {:field "x"} :y {:field "y"}}}
-                     :svg-file-path "chart.svg"}}}
-                  [_]
-                  render-vega)
+(action/defaction sink
+  "Render a Vega or Vega-Lite chart"
+  {::action/catalogue {:params-schema
+                       [:or
+                        [:map [:vega-lite-spec :map] [:svg-file-path :string]]
+                        [:map [:vega-spec :map] [:svg-file-path :string]]]
+                       :effects "filesystem write"
+                       :notes
+                       "Vega and Vega-Lite schemas require runtime validation; see the action guide for output configuration."
+                       :example
+                       {:name :chart
+                        :params
+                        {:vega-lite-spec
+                         {:$schema  "https://vega.github.io/schema/vega-lite/v5.json"
+                          :data     {:values [{:x 1 :y 2}]}
+                          :mark     "point"
+                          :encoding {:x {:field "x"} :y {:field "y"}}}
+                         :svg-file-path "chart.svg"}}}}
+  [params]
+  (render-vega params))

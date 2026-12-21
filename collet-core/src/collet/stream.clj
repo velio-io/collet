@@ -1,6 +1,9 @@
 (ns collet.stream
-  (:require [tech.v3.dataset :as ds]
-            [tech.v3.resource :as resource]))
+  (:require
+   [tech.v3.dataset :as ds]
+   [tech.v3.resource :as resource])
+  (:import [clojure.lang Counted SeqIterator Seqable Sequential]
+           [java.util Iterator]))
 
 
 (def byte-target (* 8 1024 1024))
@@ -22,31 +25,36 @@
                  (when (compare-and-set! closed false true)
                    (when scope (swap! scope dissoc id))
                    (dispose)))]
-    (when scope (swap! scope assoc id close))
+    (when scope
+      (swap! scope assoc id close))
+
     [(resource/track (Object.) {:track-type :gc :dispose-fn close}) close]))
 
 
 (defmacro with-resources
   [& body]
   `(binding [*resources* (atom {})]
-     (try ~@body (finally (doseq [close# (reverse (vals @*resources*))] (close#))))))
+     (try ~@body
+          (finally
+            (doseq [close# (reverse (vals @*resources*))]
+              (close#))))))
 
 
 (defn view
   "A batch handle. Each traversal asks its source for a cursor, without caching a head."
   [open metadata]
   (with-meta
-    (reify
-     clojure.lang.Sequential
-     clojure.lang.Seqable
+   (reify
+     Sequential
+     Seqable
      (seq [_] (seq (open)))
 
-     clojure.lang.Counted
+     Counted
      (count [_] (reduce (fn [n _] (inc n)) 0 (open)))
 
      Iterable
-     (iterator [_] (clojure.lang.SeqIterator. (lazy-seq (open)))))
-    (assoc metadata :ds-seq true)))
+     (iterator [_] (SeqIterator. (lazy-seq (open)))))
+   (assoc metadata :ds-seq true)))
 
 
 (defn rows
@@ -83,7 +91,7 @@
 
 (defn chunks
   "Pull bounded vectors from one cursor. A single wide row gets its own batch."
-  [^java.util.Iterator cursor max-rows]
+  [^Iterator cursor max-rows]
   (letfn [(step [pending]
             (lazy-seq
              (loop [items   (transient [])
@@ -100,17 +108,22 @@
 
 
 (defn managed-view
-  "Reopen a file for each traversal. Closing the handle closes all outstanding readers."
-  [open metadata]
-  (let [readers (atom {})
-        closed? (atom false)
-        close   (fn []
-                  (locking readers
-                    (reset! closed? true)
-                    (doseq [finish (vals @readers)] (finish))))]
-    (when *resources* (swap! *resources* assoc (Object.) close))
-    (view (fn []
-            (locking readers
-              (when @closed? (throw (ex-info "Dataset handle is closed." {})))
-              (binding [*resources* readers] (open))))
-          (assoc metadata :collet/close close))))
+  "Reopen a file for each traversal. Close readers before releasing any staged file."
+  ([open metadata]
+   (managed-view open metadata nil))
+
+  ([open metadata dispose]
+   (let [readers (atom {})
+         closed? (atom false)
+         close   (fn []
+                   (locking readers
+                     (when (compare-and-set! closed? false true)
+                       (try
+                         (doseq [finish (vals @readers)] (finish))
+                         (finally (when dispose (dispose)))))))]
+     (when *resources* (swap! *resources* assoc (Object.) close))
+     (view (fn []
+             (locking readers
+               (when @closed? (throw (ex-info "Dataset handle is closed." {})))
+               (binding [*resources* readers] (open))))
+           (assoc metadata :collet/close close)))))

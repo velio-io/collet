@@ -29,7 +29,7 @@
  :paths []
 
  :deps
- {org.clojure/clojure           {:mvn/version "1.12.6"}
+ {org.clojure/clojure           {:mvn/version "1.12.8"}
   io.velio/collet-core          {:local/root "collet-core"}
   io.velio/collet-action-http   {:local/root "collet-action-http"}
   io.velio/collet-action-file   {:local/root "collet-action-file"}

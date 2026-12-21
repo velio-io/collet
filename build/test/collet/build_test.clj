@@ -2,11 +2,15 @@
   (:require
    [babashka.fs :as fs]
    [clojure.edn :as edn]
+   [clojure.java.io :as io]
    [clojure.java.shell :as shell]
    [clojure.string :as str]
    [clojure.test :refer [deftest is testing]]
    [clojure.tools.build.api :as b]
-   [collet.build :as build]))
+   [collet.build :as build])
+  (:import
+   [clojure.lang LispReader$Resolver]
+   [java.io PushbackReader StringReader]))
 
 
 (defn- write-edn! [path value]
@@ -231,14 +235,55 @@
        (is (every? #(str/ends-with? (second %) (name (first %))) @calls))))))
 
 
-(defn- declared-action-types [path]
-  (let [source        (slurp (str path))
-        [_ namespace] (re-find #"(?m)^\(ns\s+([^\s()]+)" source)]
-    (map (fn [[_ dispatch]]
-           (if (str/starts-with? dispatch "::")
-             (keyword namespace (subs dispatch 2))
-             (keyword (subs dispatch 1))))
-         (re-seq #"\((?:defmethod action/(?:action-fn|prep|expand)|action/defaction(?:\s+action/(?:action-fn|prep|expand))?)\s+(::?[\w./!?+*<>=-]+)" source))))
+(defn- declared-action-type [ns-name form]
+  (when (seq? form)
+    (let [[op name arg] form]
+      (cond
+        (= 'action/defaction op)
+        (let [[_ declared-name] (macroexpand-1 (cons 'clojure.core/defn (rest form)))]
+          (get (meta declared-name) :collet.action/type (keyword (str ns-name) (str name))))
+
+        (and (= 'defmethod op)
+             ('#{action/action-fn action/prep action/expand} name)
+             (keyword? arg))
+        arg))))
+
+
+(defn- declared-action-types [reader]
+  (binding [*read-eval* false]
+    (let [eof         (Object.)
+          options     {:eof eof :read-cond :allow}
+          [_ ns-name] (read (assoc options :eof nil) reader)]
+      (binding [*reader-resolver* (reify
+                                   LispReader$Resolver
+                                   (currentNS [_] ns-name)
+                                   (resolveAlias [_ alias] (if (= alias 'action) 'collet.action alias))
+                                   (resolveClass [_ _] nil)
+                                   (resolveVar [_ _] nil))]
+        (into []
+              (keep #(declared-action-type ns-name %))
+              (take-while #(not (identical? eof %))
+                          (repeatedly #(read options reader))))))))
+
+
+(deftest catalogue-action-type-comes-from-the-attr-map
+  (let
+    [source
+     "(ns example.actions (:require [collet.action :as action]))
+                (action/defaction ^:private write-file
+                  \"Write a file.\"
+                  {:example {::action/type ::nested} ::action/type ::sink}
+                  [params] params)
+                (action/defaction default-type [params] params)
+                (action/defaction multi
+                  {::action/type ::leading}
+                  ([] nil)
+                  ([params] params)
+                  {:example {::action/type ::nested} ::action/type ::trailing})
+                (defmethod action/prep ::legacy [params] params)"]
+    (with-open [reader (PushbackReader. (StringReader. source))]
+      (is (= [:example.actions/sink :example.actions/default-type :example.actions/trailing :example.actions/legacy]
+             (declared-action-types reader))))))
 
 
 (deftest package-catalogues-match-action-dispatch-types
@@ -253,7 +298,11 @@
       (doseq [module modules
               :let   [directory (str (fs/file-name module))
                       catalogue (fs/path output "collet" "catalogue" (str directory ".edn"))
-                      declared  (set (mapcat declared-action-types (fs/glob (fs/path module "src") "**.clj")))]]
+                      declared  (into #{}
+                                      (mapcat (fn [path]
+                                                (with-open [reader (PushbackReader. (io/reader (str path)))]
+                                                  (declared-action-types reader))))
+                                      (fs/glob (fs/path module "src") "**.clj"))]]
         (#'build/stage-catalogue! context directory (str output))
         (is (fs/exists? catalogue) directory)
         (let [entries (edn/read-string (slurp (str catalogue)))]

@@ -179,7 +179,8 @@
           read        (get by-type ::file/read)]
       (is (= expected bundled))
       (is (= (count descriptors) (count by-type)))
-      (is (= file/file-params-spec (:params-schema sink)))
+      (is (= (get-in (meta #'file/write-into-file) [:collet.action/catalogue :params-schema])
+             (:params-schema sink)))
       (is (= (:doc (meta #'file/write-into-file)) (:purpose sink)))
       (is (= (:params-schema (:collet.action/catalogue (meta #'file/read-file))) (:params-schema read)))
       (is (= ::file/read (:type (edn/read-string (:example read)))))
