@@ -80,4 +80,11 @@
 
   (stop-publishers)
 
+  (require '[collet.workbench.http :as workbench-http] :reload)
+
+  (def workbench
+    (workbench-http/start! {:port 8081 :data-dir ".collet"}))
+
+  ((:stop workbench))
+
   nil)

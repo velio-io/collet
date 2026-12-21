@@ -216,7 +216,7 @@ core_version=${core_tag##*@}
 revision=$(git rev-parse "$tag^{}")
 image="velioio/collet:$app_version"
 
-docker build -f collet-app/Dockerfile \
+docker build --pull -f collet-app/Dockerfile \
   --build-arg COLLET_CORE_VERSION="$core_version" \
   --build-arg COLLET_VERSION="$app_version" \
   --build-arg COLLET_REVISION="$revision" \

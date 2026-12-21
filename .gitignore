@@ -32,3 +32,12 @@ CLAUDE.md
 .serena
 .DS_Store
 /dev/playground.clj
+/.dev-deps/
+/.pal
+/.playwright-mcp
+.openai
+/collet-app/ui/design
+package-lock.json
+!/collet-app/ui/package-lock.json
+.codex
+.claude

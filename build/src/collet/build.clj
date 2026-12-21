@@ -30,18 +30,26 @@
 
 (defn load-packages
   "Resolve Kmono versions, optionally applying changes or explicit versions."
-  [{:keys [dir versions changes?] :as opts}]
+  [{:keys [dir versions compatibility-versions changes?] :as opts}]
   (let [{:keys [root packages]} (kmono.workspace/resolve-workspace-context! dir)]
     (if (contains? opts :versions)
-      (do
+      (let [versions (merge (select-keys compatibility-versions (keys packages)) versions)]
         (when-not (and (= (set (keys packages)) (set (keys versions)))
                        (every? #(and (string? %) (not (str/blank? %)))
                                (vals versions)))
           (fail! "Complete package version overrides are required"
                  {:expected (sort (keys packages)) :supplied (sort (keys versions))}))
         (update-vals packages #(assoc % :version (get versions (:fqn %)))))
-      (let [resolved (kmono.version/resolve-package-versions root packages)
-            missing  (filterv #(nil? (:version %)) (vals resolved))]
+      (let [resolved   (kmono.version/resolve-package-versions root packages)
+            missing    (filterv #(nil? (:version %)) (vals resolved))
+            initial    (set (map :fqn (filter #(get-in % [:deps-edn :collet/artifact :initial-release?]) missing)))
+            initialize (fn [package]
+                         (cond-> package
+                           (initial (:fqn package))
+                           (assoc :version
+                             bootstrap-version
+                             :release?
+                             true)))]
         (cond
           (= (count missing) (count resolved))
           (update-vals resolved
@@ -49,7 +57,7 @@
                           :version bootstrap-version
                           :release? true))
 
-          (seq missing)
+          (some #(not (initial (:fqn %))) missing)
           (fail! "Package version tags are incomplete"
                  {:packages (sort (map :fqn missing))})
 
@@ -58,7 +66,8 @@
                                 (kmono.version/resolve-package-changes root)
                                 (kmono.version/inc-package-versions
                                  conventional/version-fn))
-                unreleased (filter #(and (seq (:commits %))
+                unreleased (filter #(and (not (initial (:fqn %)))
+                                         (seq (:commits %))
                                          (= (:version %)
                                             (get-in resolved [(:fqn %) :version])))
                                    (vals next))]
@@ -67,11 +76,11 @@
                      {:packages (sort (map :fqn unreleased))
                       :guidance "Use fix:, feat:, !, or BREAKING CHANGE:"}))
             (update-vals next
-                         #(assoc %
-                            :release?
-                            (not= (:version %) (get-in resolved [(:fqn %) :version])))))
+                         #(initialize (assoc %
+                                        :release?
+                                        (not= (:version %) (get-in resolved [(:fqn %) :version]))))))
 
-          :else resolved)))))
+          :else (update-vals resolved initialize))))))
 
 
 (defn release-packages [packages]
@@ -151,10 +160,72 @@
          (get-in package [:deps-edn :deps]))))
 
 
-(defn- prepare! [{:keys [root project packages]} package]
+(defn compatibility-manifest
+  "Pin catalogue coordinates to the versions used for this distribution."
+  [packages extra-versions app catalogues]
+  (let [versions (merge extra-versions (into {} (map (juxt key (comp :version val))) packages))]
+    {:build    {:version (:version app) :distribution (if (str/includes? (:version app) "local") "local" "release")}
+     :packages (into {}
+                     (map (fn [module]
+                            (let [coordinate (symbol "io.velio" module)
+                                  version    (get versions coordinate)]
+                              (when-not (and (string? version) (seq version))
+                                (fail! "Missing catalogue compatibility version" {:coordinate coordinate}))
+                              [(str coordinate) {:version version}])))
+                     catalogues)}))
+
+
+(defn- stage-generated-catalogue! [{:keys [root project]} package destination]
+  (let [{:keys [catalogue-namespaces]} (artifact package)
+        directory (:absolute-path package)
+        alias {:aliases {:catalogue-builder {:extra-paths [(str (io/file root "build/src"))]
+                                             :jvm-opts    (:jvm-opts project)}}}
+        {:keys [exit out err]}
+        (shell/sh "clojure"
+                  "-Sdeps" (pr-str alias)
+                  "-X:catalogue-builder" "collet.catalogue/generate"
+                  ":coordinate" (pr-str (:fqn package))
+                  ":namespaces" (pr-str catalogue-namespaces)
+                  ":destination" (pr-str (.getAbsolutePath (io/file destination)))
+                  :dir directory)]
+    (when-not (zero? exit)
+      (fail! (str "Action catalogue generation failed for " (:fqn package) "\n" err)
+             {:package (:fqn package) :out out :err err}))))
+
+
+(defn- stage-catalogue! [{:keys [packages] :as context} module class-dir]
+  (let [package (get packages (symbol "io.velio" module))
+        {:keys [catalogue catalogue-namespaces]} (artifact package)]
+    (when-not (and catalogue (seq catalogue-namespaces))
+      (fail! "Package is missing its catalogue configuration" {:module module}))
+    (stage-generated-catalogue! context package (io/file class-dir catalogue))))
+
+
+(defn- prepare! [{:keys [root project packages compatibility-versions] :as context} package]
   (b/delete {:path "target"})
   (when (seq (paths package))
     (b/copy-dir {:src-dirs (paths package) :target-dir "target/classes"}))
+  (when (:catalogue-namespaces (artifact package))
+    (stage-generated-catalogue! context package (io/file (output "target/classes") (:catalogue (artifact package)))))
+  (when-let [index (get-in (artifact package) [:knowledge :index])]
+    (let [{:keys [docs catalogues]} (edn/read-string (slurp (output index)))]
+      (doseq [{:keys [id path]} docs]
+        (let [destination (io/file (output "target/classes/collet/knowledge/docs") (str id ".md"))]
+          (io/make-parents destination)
+          (io/copy (io/file root path) destination)))
+      (doseq [module catalogues]
+        (stage-catalogue! context module (output "target/classes")))
+      (let [path (io/file (output "target/classes") (get-in (artifact package) [:knowledge :compatibility]))]
+        (io/make-parents path)
+        (spit path (pr-str (compatibility-manifest packages compatibility-versions package catalogues))))))
+  (when-let [{:keys [dir resource-root]} (:ui (artifact package))]
+    (doseq [command [["npm" "ci" "--no-audit" "--no-fund"]
+                     ["npm" "run" "build"]]]
+      (let [{:keys [exit out err]} (apply shell/sh (concat command [:dir (output dir)]))]
+        (when-not (zero? exit)
+          (fail! "Workbench frontend build failed" {:command command :out out :err err}))))
+    (b/copy-dir {:src-dirs   [(str dir "/dist/client")]
+                 :target-dir (str "target/classes/" resource-root)}))
   (io/make-parents (io/file (output "target/classes/LICENSE")))
   (io/copy (io/file root "LICENSE") (io/file (output "target/classes/LICENSE")))
   (let [basis (kmono.build/create-basis packages package)]
@@ -227,17 +298,41 @@
 
 
 (defn- build-package! [context package _opts]
-  (case (:kind (artifact package))
-    :library (build-jar! context package)
-    :uberjar (build-uberjar! context package)
-    :distribution (build-distribution! context package)))
+  (try
+    (case (:kind (artifact package))
+      :library (build-jar! context package)
+      :uberjar (build-uberjar! context package)
+      :distribution (build-distribution! context package))
+    (finally
+     (doseq [owner (if (:knowledge (artifact package)) (vals (:packages context)) [package])
+             :let  [{:keys [catalogue catalogue-namespaces]} (artifact owner)]
+             :when catalogue-namespaces]
+       (b/delete {:path (str "target/classes/" catalogue)})))))
 
 
 (defn- context [{:keys [dir packages] :as opts}]
   (let [{:keys [root]} (kmono.workspace/resolve-workspace-context! dir)]
-    {:root     root
-     :project  (project root)
-     :packages (or packages (load-packages opts))}))
+    {:root                   root
+     :project                (project root)
+     :compatibility-versions (:compatibility-versions opts)
+     :packages               (or packages (load-packages opts))}))
+
+
+(defn prepare-workbench
+  "Prepare source Workbench catalogues and dependency metadata without packaging them."
+  [opts]
+  (let [{:keys [root packages compatibility-versions] :as context} (context opts)
+        app       (or (get packages 'io.velio/collet-app)
+                      (fail! "Workbench package is missing" {}))
+        index     (edn/read-string (slurp (io/file (:absolute-path app) (get-in (artifact app) [:knowledge :index]))))
+        manifest  (assoc-in (compatibility-manifest packages compatibility-versions app (:catalogues index)) [:build :distribution] "source")
+        class-dir (io/file root "target/workbench-knowledge")
+        path      (io/file class-dir "collet/knowledge/compatibility.edn")]
+    (doseq [module (:catalogues index)]
+      (stage-catalogue! context module class-dir))
+    (io/make-parents path)
+    (spit path (pr-str manifest))
+    {:manifest (str path) :build (:build manifest) :packages (:packages manifest)}))
 
 
 (defn build

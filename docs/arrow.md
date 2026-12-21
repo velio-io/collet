@@ -89,6 +89,11 @@ supports precision through 38 and Decimal256 through 76. BigDecimal must fit
 the declared precision and scale exactly; required rounding and overflow fail.
 Logical BigInteger uses decimal scale zero and Arrow field metadata.
 
+For local timestamps, `:local-date-time` stores microseconds and
+`:local-date-time-nanos` stores nanoseconds. Both use LocalDateTime without
+a time zone. Parquet batch reads choose the precision from the source.
+Use `:binary` for byte arrays such as Parquet BLOB values.
+
 Use Instant, LocalDate, LocalDateTime, or LocalTime. java.util.Date and all
 of its subclasses are rejected rather than normalized implicitly.
 

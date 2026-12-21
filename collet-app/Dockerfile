@@ -1,27 +1,54 @@
 ARG COLLET_CORE_VERSION="0.0.0-local"
 ARG COLLET_VERSION="0.0.0-local"
 ARG COLLET_REVISION="docker-build"
+# Release builds supply the independently resolved optional package versions.
+ARG COLLET_COMPATIBILITY_VERSIONS="{io.velio/collet-action-http \"0.0.0-local\" io.velio/collet-action-file \"0.0.0-local\" io.velio/collet-action-jdbc \"0.0.0-local\" io.velio/collet-action-s3 \"0.0.0-local\" io.velio/collet-action-queue \"0.0.0-local\" io.velio/collet-action-odata \"0.0.0-local\" io.velio/collet-action-jslt \"0.0.0-local\" io.velio/collet-action-llm \"0.0.0-local\" io.velio/collet-action-sparql \"0.0.0-local\" io.velio/collet-action-vega \"0.0.0-local\" io.velio/collet-action-lucene \"0.0.0-local\"}"
+
+FROM node:22-bookworm-slim AS node
+FROM babashka/babashka:1.12.218 AS babashka
 
 FROM clojure:temurin-25-tools-deps AS builder
+
+COPY --from=node /usr/local/ /usr/local/
+COPY --from=babashka /usr/local/bin/bb /usr/local/bin/bb
 
 ARG COLLET_CORE_VERSION
 ARG COLLET_VERSION
 ARG COLLET_REVISION
+ARG COLLET_COMPATIBILITY_VERSIONS
 
 WORKDIR /build
+
+COPY scripts/prepare-llm-sdk.bb /build/scripts/prepare-llm-sdk.bb
+COPY patches/clojure-llm-sdk-0.6.4-lifecycle.patch /build/patches/clojure-llm-sdk-0.6.4-lifecycle.patch
+RUN bb scripts/prepare-llm-sdk.bb
 
 COPY LICENSE /build/LICENSE
 COPY deps.edn /build/deps.edn
 COPY build /build/build
 COPY collet-core /build/collet-core
 COPY collet-app /build/collet-app
+COPY docs /build/docs
+COPY README.md /build/README.md
+COPY collet-action-http /build/collet-action-http
+COPY collet-action-file /build/collet-action-file
+COPY collet-action-jdbc /build/collet-action-jdbc
+COPY collet-action-s3 /build/collet-action-s3
+COPY collet-action-queue /build/collet-action-queue
+COPY collet-action-odata /build/collet-action-odata
+COPY collet-action-jslt /build/collet-action-jslt
+COPY collet-action-llm /build/collet-action-llm
+COPY collet-action-sparql /build/collet-action-sparql
+COPY collet-action-vega /build/collet-action-vega
+COPY collet-action-lucene /build/collet-action-lucene
 
 RUN clojure -T:build build :module :collet-app \
       :versions "{io.velio/collet-core \"${COLLET_CORE_VERSION}\" \
-                  io.velio/collet-app \"${COLLET_VERSION}\"}"
+                  io.velio/collet-app \"${COLLET_VERSION}\"}" \
+      :compatibility-versions "${COLLET_COMPATIBILITY_VERSIONS}"
 
 
-FROM eclipse-temurin:25.0.3_9-jre
+FROM eclipse-temurin:25.0.5.1_2-jre-resolute
 
 ARG COLLET_VERSION
 ARG COLLET_REVISION
@@ -48,7 +75,7 @@ COPY collet-app/resources/jmx.yaml /app/jmx/jmx.yaml
 
 ARG TARGETPLATFORM
 ARG TINI_ARCH
-ARG WGET_VERSION=1.25.0-2ubuntu4.3
+ARG WGET_VERSION=1.25.0-2ubuntu4.4
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends wget="${WGET_VERSION}" && \

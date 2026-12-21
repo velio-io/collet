@@ -1,5 +1,10 @@
 ### Install Collet CLI
 
+The CLI starts its Java pod with `java` from your `PATH`. Use Temurin
+`25.0.5.1+2` or a later JDK patched for Java4Shell (CVE-2026-114938).
+Check `java -version` before starting the CLI.
+[Java runtime mitigation](../collet-app/deploy.md#java4shell-cve-2026-114938)
+
 Download the tar file from the latest release and extract it.
 
 ```shell

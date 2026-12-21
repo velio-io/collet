@@ -35,6 +35,12 @@
      metrics)))
 
 
-(defmethod action/action-fn :stats
-  [_]
-  calc-stats)
+(action/defaction stats
+  "Count and describe a sequence"
+  {::action/type      :stats
+   ::action/catalogue {:params-schema [:map [:sequence :any] [:cat? {:optional true} :boolean]]
+                       :effects       "pure"
+                       :notes         ""
+                       :example       {:name :stats :selectors {rows [:inputs :load]} :params {:sequence rows}}}}
+  [params]
+  (calc-stats params))

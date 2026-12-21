@@ -4,6 +4,7 @@
    [clojure.java.io :as io]
    [clojure.string :as string]
    [collet.action :as action]
+   [collet.actions.llm.client :as client]
    [collet.utils :as utils]
    [malli.json-schema :as json-schema]
    [wkok.openai-clojure.api :as openai])
@@ -11,6 +12,37 @@
    [java.io ByteArrayOutputStream InputStream]
    [java.util Base64]
    [org.apache.tika Tika]))
+
+
+(action/defaction request
+  "Run a synchronous multi-provider LLM operation"
+  {::action/catalogue
+   (assoc {:documentation "collet://docs/generic-actions"
+           :effects "network request; provider cost"
+           :notes
+           "One attempt by default. Explicit bounded retries; no streaming or automatic tool execution. SDK publication currently gates release."
+           :example
+           {:name :answer
+            :params
+            {:operation  :chat
+             :provider   :openai
+             :model      "configured-model"
+             :messages   [{:role :user :content "Hello"}]
+             :connection {:api-key "configured-key"}}
+            :return [:data]}}
+     :params-schema client/request-params-spec)}
+  [options]
+  (client/request options))
+
+
+(defmethod action/prep ::request
+  [spec]
+  (assoc spec :collet/sensitive? true))
+
+
+(defmethod action/prep ::openai
+  [spec]
+  (assoc spec :collet/sensitive? true))
 
 
 (defn question->msgs
@@ -86,10 +118,12 @@
                       :api-key api-key
                       :api-endpoint api-endpoint
                       :organization organization))]
-    (-> completions
-        :choices
-        first
-        :message)))
+    (let [message (get-in completions [:choices 0 :message])]
+      (when (or (:error completions)
+                (not (or (string? (:content message)) (seq (:tool_calls message)))))
+        (throw (ex-info "OpenAI returned an error or malformed response."
+                        {:code :llm/invalid-response :collet/redact-params true})))
+      message)))
 
 
 (defn parse-arguments
@@ -323,6 +357,33 @@
       response)))
 
 
-(defmethod action/action-fn ::openai
-  [_]
-  ask-openai)
+(action/defaction openai
+  "Ask an OpenAI-compatible model to transform or analyse data"
+  {::action/catalogue {:params-schema
+                       [:map
+                        [:question :string]
+                        [:model :string]
+                        [:api-key :string]
+                        [:vars {:optional true} :map]
+                        [:images {:optional true} [:vector :any]]
+                        [:api-endpoint {:optional true} :string]
+                        [:organization {:optional true} :string]
+                        [:response-format {:optional true} :map]
+                        [:max-tokens {:optional true} :int]
+                        [:temperature {:optional true} number?]
+                        [:top-p {:optional true} number?]
+                        [:tools {:optional true} [:vector :any]]
+                        [:as {:optional true} [:enum :values]]]
+                       :effects "network request; provider cost; tools may have other effects"
+                       :notes ""
+                       :example
+                       {:name      :summarize
+                        :selectors {key [:config :api-key]}
+                        :params    {:question "Summarize this report" :model "configured-model" :api-key key}}}}
+  [params]
+  (try (ask-openai params)
+       (catch InterruptedException _
+         (.interrupt (Thread/currentThread))
+         (throw (InterruptedException. "LLM request interrupted.")))
+       (catch Exception _
+         (throw (ex-info "OpenAI action failed." {:code :llm/request-failed :collet/redact-params true})))))

@@ -2,11 +2,15 @@
   (:require
    [babashka.fs :as fs]
    [clojure.edn :as edn]
+   [clojure.java.io :as io]
    [clojure.java.shell :as shell]
    [clojure.string :as str]
    [clojure.test :refer [deftest is testing]]
    [clojure.tools.build.api :as b]
-   [collet.build :as build]))
+   [collet.build :as build])
+  (:import
+   [clojure.lang LispReader$Resolver]
+   [java.io PushbackReader StringReader]))
 
 
 (defn- write-edn! [path value]
@@ -164,6 +168,23 @@
            (is (= "1.2.4" (get-in releases ['example/pkg-cli :version])))))))))
 
 
+(deftest newly-declared-package-can-bootstrap-without-a-fabricated-tag
+  (with-workspace
+   (fn [root]
+     (git! root "tag" "example/pkg-a@1.2.3")
+     (git! root "tag" "example/pkg-b@1.2.3")
+     (is (thrown-with-msg? clojure.lang.ExceptionInfo
+                           #"tags are incomplete"
+                           (build/load-packages {:dir root})))
+     (let [path (fs/path root "pkg-cli" "deps.edn")]
+       (write-edn! path
+                   (assoc-in (edn/read-string (slurp (str path)))
+                    [:collet/artifact :initial-release?]
+                    true)))
+     (is (= "0.2.8" (get-in (build/load-packages {:dir root}) ['example/pkg-cli :version])))
+     (is (get-in (build/load-packages {:dir root :changes? true}) ['example/pkg-cli :release?])))))
+
+
 (deftest runtime-changes-require-a-release-producing-commit
   (with-workspace
    (fn [root]
@@ -192,7 +213,9 @@
      (let [versions {'example/pkg-a   "2.1.0"
                      'example/pkg-b   "3.2.1"
                      'example/pkg-cli "4.0.0"}
-           packages (build/load-packages {:dir root :versions versions})]
+           packages (build/load-packages {:dir      root
+                                          :versions (dissoc versions 'example/pkg-b)
+                                          :compatibility-versions {'example/pkg-b "3.2.1" 'example/external "5.0.0"}})]
        (is (= versions (into {} (map (juxt key (comp :version val))) packages)))))))
 
 
@@ -210,3 +233,115 @@
          #(build/build {:dir root :module :pkg-b}))
        (is (= ['example/pkg-a 'example/pkg-b] (mapv first @calls)))
        (is (every? #(str/ends-with? (second %) (name (first %))) @calls))))))
+
+
+(defn- declared-action-type [ns-name form]
+  (when (seq? form)
+    (let [[op name arg] form]
+      (cond
+        (= 'action/defaction op)
+        (let [[_ declared-name] (macroexpand-1 (cons 'clojure.core/defn (rest form)))]
+          (get (meta declared-name) :collet.action/type (keyword (str ns-name) (str name))))
+
+        (and (= 'defmethod op)
+             ('#{action/action-fn action/prep action/expand} name)
+             (keyword? arg))
+        arg))))
+
+
+(defn- declared-action-types [reader]
+  (binding [*read-eval* false]
+    (let [eof         (Object.)
+          options     {:eof eof :read-cond :allow}
+          [_ ns-name] (read (assoc options :eof nil) reader)]
+      (binding [*reader-resolver* (reify
+                                   LispReader$Resolver
+                                   (currentNS [_] ns-name)
+                                   (resolveAlias [_ alias] (if (= alias 'action) 'collet.action alias))
+                                   (resolveClass [_ _] nil)
+                                   (resolveVar [_ _] nil))]
+        (into []
+              (keep #(declared-action-type ns-name %))
+              (take-while #(not (identical? eof %))
+                          (repeatedly #(read options reader))))))))
+
+
+(deftest catalogue-action-type-comes-from-the-attr-map
+  (let
+    [source
+     "(ns example.actions (:require [collet.action :as action]))
+                (action/defaction ^:private write-file
+                  \"Write a file.\"
+                  {:example {::action/type ::nested} ::action/type ::sink}
+                  [params] params)
+                (action/defaction default-type [params] params)
+                (action/defaction multi
+                  {::action/type ::leading}
+                  ([] nil)
+                  ([params] params)
+                  {:example {::action/type ::nested} ::action/type ::trailing})
+                (defmethod action/prep ::legacy [params] params)"]
+    (with-open [reader (PushbackReader. (StringReader. source))]
+      (is (= [:example.actions/sink :example.actions/default-type :example.actions/trailing :example.actions/legacy]
+             (declared-action-types reader))))))
+
+
+(deftest package-catalogues-match-action-dispatch-types
+  (let [modules (filter #(or (= "collet-core" (str (fs/file-name %)))
+                             (str/starts-with? (str (fs/file-name %)) "collet-action-"))
+                        (map fs/parent (fs/glob "." "collet-*/deps.edn")))
+        root    (str (fs/absolutize "."))
+        context (#'build/context {:dir root})
+        output  (fs/create-temp-dir {:prefix "collet-catalogue-test-"})]
+    (try
+      (is (= 12 (count modules)))
+      (doseq [module modules
+              :let   [directory (str (fs/file-name module))
+                      catalogue (fs/path output "collet" "catalogue" (str directory ".edn"))
+                      declared  (into #{}
+                                      (mapcat (fn [path]
+                                                (with-open [reader (PushbackReader. (io/reader (str path)))]
+                                                  (declared-action-types reader))))
+                                      (fs/glob (fs/path module "src") "**.clj"))]]
+        (#'build/stage-catalogue! context directory (str output))
+        (is (fs/exists? catalogue) directory)
+        (let [entries (edn/read-string (slurp (str catalogue)))]
+          (is (= declared (set (map :type entries))) directory)
+          (doseq [descriptor entries]
+            (is (= (str "io.velio/" directory) (:coordinate descriptor)))
+            (is (= (:type descriptor) (:type (edn/read-string (:example descriptor))))))))
+      (finally (fs/delete-tree output)))))
+
+
+(deftest compatibility-manifest-uses-independent-package-versions
+  (let [app      {:version "1.2.3"}
+        packages {'io.velio/collet-core {:version "2.3.4"}}]
+    (is (= {"io.velio/collet-core" {:version "2.3.4"} "io.velio/collet-action-http" {:version "3.4.5"}}
+           (:packages (build/compatibility-manifest packages {'io.velio/collet-action-http "3.4.5"} app ["collet-core" "collet-action-http"]))))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo
+                          #"Missing catalogue compatibility"
+                          (build/compatibility-manifest packages {} app ["collet-action-http"])))))
+
+
+(deftest source-workbench-preparation-does-not-build-packages
+  (with-workspace
+   (fn [root]
+     (let [app-root (fs/path root "collet-app")
+           index    "resources/collet/knowledge/index.edn"
+           packages {'io.velio/collet-app         {:version       "1.2.3"
+                                                   :absolute-path (str app-root)
+                                                   :deps-edn      {:collet/artifact {:knowledge {:index index}}}}
+                     'io.velio/collet-core        {:version "2.3.4"}
+                     'io.velio/collet-action-http {:version "3.4.5"}}]
+       (write-edn! (fs/path app-root index) {:catalogues ["collet-core" "collet-action-http"]})
+       (with-redefs-fn {#'build/build-package!   (fn [& _] (throw (ex-info "Must not build" {})))
+                        #'build/stage-catalogue! (fn [_ module class-dir]
+                                                   (write-edn! (fs/path class-dir (str module ".edn")) []))}
+         (fn []
+           (let [result   (build/prepare-workbench {:dir root :packages packages})
+                 manifest (edn/read-string (slurp (:manifest result)))]
+             (is (= (str (fs/path root "target/workbench-knowledge/collet/knowledge/compatibility.edn")) (:manifest result)))
+             (is (= {:version "1.2.3" :distribution "source"} (:build manifest)))
+             (is (= {"io.velio/collet-core" {:version "2.3.4"} "io.velio/collet-action-http" {:version "3.4.5"}} (:packages manifest)))
+             (is (fs/exists? (fs/path root "target/workbench-knowledge/collet-action-http.edn")))
+             (is (not (fs/exists? (fs/path app-root "target")))))))))))

@@ -70,7 +70,25 @@
                   :in fold-in)}]))
 
 
-(defmethod action/prep :enrich
+(action/defaction prepare-enrich
+  "Apply another action to each selected item and collect results"
+  {::action/type      :enrich
+   ::action/multifn   action/prep
+   ::action/catalogue {:action-schema
+                       [:map
+                        [:action :keyword]
+                        [:target [:vector :any]]
+                        [:fold-in {:optional true} [:vector :any]]]
+                       :params-schema [:or :map [:vector :any]]
+                       :effects "depends on nested action"
+                       :notes
+                       "Enrich uses top-level :action and :target, not a nested :params wrapper. Expanded during preparation."
+                       :example
+                       {:name      :enriched
+                        :action    :clj/identity
+                        :target    [:inputs :load]
+                        :selectors {item [:$enrich/item]}
+                        :params    [item]}}}
   [action-spec]
   (enrich action-spec))
 

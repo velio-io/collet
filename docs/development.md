@@ -11,6 +11,7 @@ artifact contract in its own `deps.edn` under `:collet/artifact`.
   version, which is a compatibility break from previous releases.
 - Clojure CLI.
 - Babashka.
+- Node.js 22 and npm for the bundled Workbench in `collet-app`.
 - zprint is pinned by the repository and runs through `bb fmt:check` and
   `bb fmt:fix`; no standalone formatter installation is required.
 - `clj-paren-repair` for the agent Clojure workflow.
@@ -21,6 +22,11 @@ artifact contract in its own `deps.edn` under `:collet/artifact`.
 
 The workspace pins Kmono and its CLI to 4.12.3, Kaven to 1.0.0, and
 `tools.build` to 0.10.14.
+
+The generic LLM integration currently needs `bb dev:llm-sdk` before dependency
+resolution. This clones the pinned upstream checkout, applies the reviewed
+lifecycle patch, runs its offline tests and installs a distinct local snapshot.
+It does not publish. See [the SDK release gate](./llm-and-sparql.md#sdk-development-dependency).
 
 ## Source and published dependencies
 
@@ -36,6 +42,12 @@ Do not edit generated POMs or introduce internal Maven pins into source `deps.ed
 files. Versions are derived from package tags; there is no source version file,
 manual version-bump command, or supported `bb version` task.
 
+A genuinely new package may declare `:initial-release? true` in its artifact
+contract to use the workspace bootstrap version before its first tag exists.
+Once tagged, ordinary Kmono version resolution takes precedence. An untagged
+existing package without this declaration remains an error. This declaration
+does not create a tag or publish an artifact.
+
 ## Repository commands
 
 Run build, workspace, verification, and release commands from the repository root:
@@ -50,6 +62,7 @@ Run build, workspace, verification, and release commands from the repository roo
 | `bb test:integration` | Builds app/CLI outputs, then runs only integration tests in integration-bearing packages; Docker is required. |
 | `bb test` | Runs the complete unit and integration suite; Docker is intentionally required. |
 | `bb test:module <module>` | Runs one package's complete `:test` alias in its own JVM; Docker may be required. Cognitect test-runner options may follow the module. |
+| `bb workbench:prepare` | Writes generated action catalogues and the compatibility manifest under the ignored `target/workbench-knowledge/`. Run before source startup and regenerate and restart after action metadata or package versions change. |
 | `bb build [module]` | Builds one package and its dependencies, or every package, in dependency order. |
 | `bb install [module]` | Installs one publishable package and its dependencies, or all publishable packages, into the local Maven repository. |
 | `bb verify` | Builds artifacts and checks their public POM coordinates/internal dependency versions, namespace entries, executable entrypoints, CLI archive layout/modes, and Vega golden output. |
@@ -60,6 +73,20 @@ Package selectors are directory names such as `collet-core`,
 `collet-action-http`, `collet-actions`, `collet-app`, and `collet-cli`. Package-local
 `clojure -M:test` remains useful while developing one module; the table above is the
 supported repository orchestration contract.
+
+`action/defaction` accepts the same declaration as `defn` and registers the
+function under its qualified name as a keyword. Supply `::action/type` in the
+attribute map to use a different action type. Use `::action/multifn` for a
+lifecycle hook such as `action/prep`. With `::action/factory? true`, the
+function receives the action spec and returns the runtime handler.
+
+The build reads the function Var's docstring, Malli schema, and
+`::action/catalogue` metadata in the package's `:catalogue-namespaces`.
+Registrations with `::action/catalogue` supply one entry per action type.
+The macro preserves literal catalogue maps as EDN data. Use an expression
+such as `(assoc {...} :params-schema schema)` to compute a catalogue map.
+The generator adds the action type to each example and writes the catalogue
+resources for the package and Workbench JARs.
 
 Always invoke the formatter through `bb fmt:check` or `bb fmt:fix`. This uses
 the pinned Clojure formatter even on macOS, where `/usr/bin/zprint` is an
