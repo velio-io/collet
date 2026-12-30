@@ -48,6 +48,7 @@ manual version-bump command, or supported `bb version` task.
 
 A genuinely new package may declare `:initial-release? true` in its artifact
 contract to use the workspace bootstrap version before its first tag exists.
+Add `:initial-version "0.3.0"` to start at another version.
 Once tagged, ordinary Kmono version resolution takes precedence. An untagged
 existing package without this declaration remains an error. This declaration
 does not create a tag or publish an artifact.

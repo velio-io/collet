@@ -3,6 +3,7 @@
   :public-namespaces    [collet.actions.sparql]
   :publish?             true
   :initial-release?     true
+  :initial-version      "0.3.0"
   :kind                 :library
   :catalogue            "collet/catalogue/collet-action-sparql.edn"
   :catalogue-namespaces [collet.actions.sparql]}

@@ -196,7 +196,16 @@
                     [:collet/artifact :initial-release?]
                     true)))
      (is (= "0.2.8" (get-in (build/load-packages {:dir root}) ['example/pkg-cli :version])))
-     (is (get-in (build/load-packages {:dir root :changes? true}) ['example/pkg-cli :release?])))))
+     (is (get-in (build/load-packages {:dir root :changes? true}) ['example/pkg-cli :release?]))
+     (testing "the package can choose its first version"
+       (let [path (fs/path root "pkg-cli" "deps.edn")]
+         (write-edn! path
+                     (assoc-in (edn/read-string (slurp (str path)))
+                      [:collet/artifact :initial-version]
+                      "0.3.0"))
+         (doseq [changes? [false true]]
+           (is (= "0.3.0"
+                  (get-in (build/load-packages {:dir root :changes? changes?}) ['example/pkg-cli :version])))))))))
 
 
 (deftest runtime-changes-require-a-release-producing-commit

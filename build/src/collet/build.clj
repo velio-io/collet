@@ -56,7 +56,7 @@
                          (cond-> package
                            (initial (:fqn package))
                            (assoc :version
-                             bootstrap-version
+                             (get-in package [:deps-edn :collet/artifact :initial-version] bootstrap-version)
                              :release?
                              true)))]
         (cond
