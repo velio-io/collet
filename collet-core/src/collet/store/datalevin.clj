@@ -1,9 +1,11 @@
 (ns collet.store.datalevin
   (:require
+   [clojure.string :as str]
    [clojure.walk :as walk]
    [collet.store :as store]
    [datalevin.core :as d]
-   [datalevin.idoc :as idoc])
+   [datalevin.idoc :as idoc]
+   [datalevin.interpret :as interpret])
   (:import
    [clojure.lang ExceptionInfo]))
 
@@ -84,7 +86,48 @@
    :artifact/parts         {:db/valueType :db.type/long}
    :artifact/schema        {:db/valueType :db.type/idoc
                             :db/domain    "artifact_schemas"}
-   :artifact/created-at    {:db/valueType :db.type/long}})
+   :artifact/created-at    {:db/valueType :db.type/long}
+
+   :functions/version      {:db/valueType :db.type/long}})
+
+
+;; Increase this number whenever a stored function changes.
+(def ^:private functions-version 1)
+
+
+(def ^:private check-snapshot
+  "Runs inside the write transaction, on the server for a remote database.
+   Datalevin interprets it in a sandbox, so it can't call Collet code.
+   See `read-snapshot` for the format of `reads`."
+  (interpret/inter-fn [db {:keys [reads before read-tx no-write?]}]
+    (when-not (and (some? read-tx) (= read-tx (:max-tx db)))
+      ;; An unrelated commit can advance the transaction ID.
+      (let [current (mapv (fn [[op query & args]]
+                            (case op
+                              :pull (datalevin.core/pull db query (first args))
+                              :q (set (apply datalevin.core/q query db args))))
+                          reads)]
+        (when (not= before current)
+          ;; A server logs this error with its data, so it must not include the snapshot.
+          (throw (ex-info "Snapshot changed before the write." {:collet.store/check :changed})))))
+    (when no-write?
+      ;; An empty transact! still advances the transaction ID and notifies listeners.
+      (throw (ex-info "No changes to commit." {:collet.store/check :unchanged})))
+    []))
+
+
+(defn- install-functions! [conn]
+  (let [installed (:functions/version
+                   (d/pull (d/db conn) [:functions/version] [:db/ident :collet.store/functions]))]
+    (when (and installed (> installed functions-version))
+      (throw (ex-info "This database was opened by a newer version of Collet. Upgrade Collet to use it."
+                      {:collet.error/type :collet.error/store-version-unsupported
+                       :installed         installed
+                       :supported         functions-version})))
+    (when (not= installed functions-version)
+      (d/transact! conn
+        [{:db/ident :collet.store/check-snapshot :db/fn check-snapshot}
+         {:db/ident :collet.store/functions :functions/version functions-version}]))))
 
 
 (defn- to-idoc
@@ -254,40 +297,61 @@
       (when (= (get before id-attribute) (get entity id-attribute)) entity))))
 
 
+(defn- read-snapshot
+  "Run `reads` and return their results in order. Each read is plain data:
+   [:pull pattern ref] or [:q query & args]. A query must return a collection."
+  [db reads]
+  (mapv (fn [[op query & args]]
+          (case op
+            :pull (d/pull db query (first args))
+            :q (set (apply d/q query db args))))
+        reads))
+
+
+(defn- check-result
+  "Return what `check-snapshot` reported, or nil for any other error."
+  [error]
+  ;; An embedded database throws the function's error as it is or as a cause.
+  ;; A server sends its data in :err-data.
+  (->> (iterate ex-cause error)
+       (take-while some?)
+       (mapcat (fn [e] [(ex-data e) (:err-data (ex-data e))]))
+       (some #(when (:collet.store/check %) %))))
+
+
+(defn- original-error
+  "Restore an error that a server rejected a write with, as an embedded database throws it.
+   Datalevin wraps it in an error that holds the whole write."
+  [error]
+  (let [{:keys [server-message err-data]} (ex-data error)]
+    (if server-message
+      (ex-info server-message (or err-data {}))
+      error)))
+
+
 (defn- transact-checked!
-  "Return the checked snapshot and the transaction report, if there were writes."
-  [conn read-snapshot prepare-tx]
-  (let [db    (d/db conn)
-        check (fn check [db before read-tx skip!]
-                (when-not (and (some? read-tx) (= read-tx (:max-tx db)))
-                  ;; An unrelated commit can advance the transaction ID.
-                  (let [current (read-snapshot db)]
-                    (when (not= before current)
-                      (throw (ex-info "Snapshot changed before the write."
-                                      {::retry check :before current :read-tx (:max-tx db)})))))
-                (when skip! (skip! nil))
-                [])]
-    (loop [read-tx (:max-tx db)
-           before  (read-snapshot db)]
-      (let [tx     (prepare-tx before)
-            result (try
-                     (if (seq tx)
-                       (d/transact! conn (into [[:db.fn/call check before read-tx nil]] tx))
-                       (with-no-write-result
-                        (fn [skip!] (d/transact! conn [[:db.fn/call check before read-tx skip!]]))))
-                     (catch ExceptionInfo e
-                       (let [data (ex-data e)]
-                         (if (identical? check (::retry data)) data (throw e)))))]
-        (if (identical? check (::retry result))
-          (recur (:read-tx result) (:before result))
-          [before result])))))
+  "Run `reads`, build a transaction from their results with `prepare-tx` and commit it
+   only if the results are still the same. Otherwise start again.
+   Return the results and the transaction report, if there were writes."
+  [conn reads prepare-tx]
+  (loop []
+    (let [db     (d/db conn)
+          before (read-snapshot db reads)
+          tx     (prepare-tx before)
+          check  {:reads reads :before before :read-tx (:max-tx db) :no-write? (empty? tx)}
+          result (try
+                   (d/transact! conn (into [[:collet.store/check-snapshot check]] tx))
+                   (catch ExceptionInfo e
+                     (or (check-result e) (throw (original-error e)))))]
+      (case (:collet.store/check result)
+        :changed (recur)
+        :unchanged [before nil]
+        [before result]))))
 
 
 (defn- transact-entity! [conn ref pattern attributes tx]
   (let [pattern (conj pattern :db/id)
-        [before report] (transact-checked! conn
-                                           #(d/pull % pattern ref)
-                                           (constantly tx))]
+        [[before] report] (transact-checked! conn [[:pull pattern ref]] (constantly tx))]
     (entity-from-report before (first ref) attributes report)))
 
 
@@ -363,7 +427,7 @@
           (d/q query (d/db conn) task-id task-pull-pattern))))
 
 
-(defn- releasable-artifacts [db run-id retained]
+(defn- releasable-artifacts [run-id retained]
   (let [query '[:find [(pull ?artifact pattern) ...]
                 :in $ ?run-id ?retained pattern
                 :where [?run :run/id ?run-id]
@@ -373,13 +437,13 @@
                  [?artifact :artifact/task ?task]
                  [?task :task/id ?id]
                  [(contains? ?retained ?id)])]]
-    (set (d/q (cond-> query
-                ;; A nil retention entry also keeps artifacts that lack a task ID.
-                (contains? retained nil) (conj '[?artifact :artifact/task ?owner] '[?owner :task/id]))
-              db
-              run-id
-              retained
-              artifact-pull-pattern))))
+    [:q
+     (cond-> query
+       ;; A nil retention entry also keeps artifacts that lack a task ID.
+       (contains? retained nil) (conj '[?artifact :artifact/task ?owner] '[?owner :task/id]))
+     run-id
+     retained
+     artifact-pull-pattern]))
 
 
 (defn- draft-source! [source]
@@ -536,14 +600,16 @@
           :pipeline/created-at (System/currentTimeMillis)}]))))
 
 
-(defn- check-new-run! [db run-id pipeline-key]
-  (when-not (d/q '[:find ?p . :in $ ?key :where [?p :pipeline/key ?key] [?p :pipeline/plan]]
-                 db
-                 pipeline-key)
+(defn- new-run-reads [run-id pipeline-key]
+  [[:q '[:find [?p ...] :in $ ?key :where [?p :pipeline/key ?key] [?p :pipeline/plan]] pipeline-key]
+   [:pull [:run/id] [:run/id run-id]]])
+
+
+(defn- check-new-run! [run-id [pipelines existing-run]]
+  (when (empty? pipelines)
     (throw (ex-info "Pipeline revision was deleted before execution started." {:code "pipeline-not-found"})))
-  (when (d/entid db [:run/id run-id])
-    (throw (ex-info "Run already exists." {:collet.error/type :collet.error/run-already-exists :run-id run-id})))
-  [])
+  (when existing-run
+    (throw (ex-info "Run already exists." {:collet.error/type :collet.error/run-already-exists :run-id run-id}))))
 
 
 (defrecord DatalevinStore [dir conn]
@@ -671,9 +737,11 @@
                                 (assoc :task/inputs
                                        (mapv task-id->temp-id (:task/inputs task)))))
                             task-runs)
-          report           (d/transact! conn
-                             (into [[:db.fn/call check-new-run! run-id pipeline-key] run-entity]
-                                   task-entities))
+          [_ report]       (transact-checked! conn
+                                              (new-run-reads run-id pipeline-key)
+                                              (fn [snapshot]
+                                                (check-new-run! run-id snapshot)
+                                                (into [run-entity] task-entities)))
           stored           (asserted-attributes report (get-in report [:tempids -1]))]
       (assoc stored :run/pipeline pipeline)))
 
@@ -709,13 +777,10 @@
     (let [run-ref       [:run/id run-id]
           retained      (set retained-task-ids)
           run-tx        (when (seq run-changes) (entity-changes run-ref run-changes))
-          read-snapshot (fn [db]
-                          [(d/pull db run-snapshot-pattern run-ref)
-                           (releasable-artifacts db run-id retained)])
           [[before released] report]
           (transact-checked!
            conn
-           read-snapshot
+           [[:pull run-snapshot-pattern run-ref] (releasable-artifacts run-id retained)]
            (fn [[_ released]]
              (into (vec run-tx)
                    (map (fn [artifact] [:db.fn/retractEntity [:artifact/id (:artifact/id artifact)]]))
@@ -766,17 +831,32 @@
       (update deleted :versions #(vec (sort %))))))
 
 
+(defn- without-password [uri]
+  (str/replace uri #"(//[^:/]*):.*@" "$1:***@"))
+
+
 (defn store
-  "Creates an open embedded Datalevin Store.
-  The default database directory is `./.collet/db`."
+  "Creates an open Datalevin Store.
+
+  :dir  directory of an embedded database, `./.collet/db` by default
+  :uri  address of a database on a Datalevin server, such as
+        `dtlv://user:password@host:8898/collet`. Use it instead of :dir.
+        Pipeline and draft writes don't work on a server yet."
   ([]
    (store {}))
 
-  ([{:keys [dir]
-     :or   {dir "./.collet/db"}}]
-   (let [dir  (str dir)
-         conn (d/get-conn dir
-                          schema
-                          {:closed-schema? true
-                           :validate-data? true})]
-     (->DatalevinStore dir conn))))
+  ([{:keys [dir uri]}]
+   (when (and dir uri)
+     (throw (ex-info "Pass either :dir or :uri to open a Store, not both."
+                     {:dir (str dir) :uri (without-password uri)})))
+   (let [location (or uri (str (or dir "./.collet/db")))
+         conn     (d/get-conn location
+                              schema
+                              {:closed-schema? true
+                               :validate-data? true})]
+     (try
+       (install-functions! conn)
+       (catch Throwable e
+         (d/close conn)
+         (throw e)))
+     (->DatalevinStore (without-password location) conn))))

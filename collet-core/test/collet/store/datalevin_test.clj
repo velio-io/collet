@@ -119,6 +119,29 @@
        (delete-store! path)))))
 
 
+(deftest stored-functions-are-installed-once
+  (let [path (temporary-store-path)
+        dir  (str path)]
+    (try
+      (let [db        (datalevin/store {:dir dir})
+            installed (:max-tx (d/db (:conn db)))]
+        (store/close! db)
+        (let [db (datalevin/store {:dir dir})]
+          (is (= installed (:max-tx (d/db (:conn db)))))
+          (d/transact! (:conn db) [{:db/ident :collet.store/functions :functions/version 1000}])
+          (store/close! db)))
+      (is (= {:collet.error/type :collet.error/store-version-unsupported :installed 1000 :supported 1}
+             (try (datalevin/store {:dir dir})
+                  (catch ExceptionInfo e (ex-data e)))))
+      (finally (delete-store! path)))))
+
+
+(deftest store-location-is-a-directory-or-an-address
+  (is (= {:dir "db" :uri "dtlv://collet:***@localhost/db"}
+         (try (datalevin/store {:dir "db" :uri "dtlv://collet:p@ss:word@localhost/db"})
+              (catch ExceptionInfo e (ex-data e))))))
+
+
 (deftest store-schema-declares-the-complete-durable-domain
   (with-store [db]
     (is
@@ -161,7 +184,8 @@
           :artifact/bytes
           :artifact/parts :artifact/max-row-bytes :artifact/records
           :artifact/schema
-          :artifact/created-at}
+          :artifact/created-at
+          :functions/version}
         (->> (d/schema (:conn db))
              keys
              (remove #(= "db" (namespace %)))

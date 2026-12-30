@@ -55,6 +55,8 @@
                  "--enable-native-access=ALL-UNNAMED"]
    :main-opts   ["-m" "cognitect.test-runner"]}
 
+  :integration {}
+
   :dev
   {:extra-paths ["dev/src"]
    :jvm-opts    ["--add-opens=java.base/java.nio=ALL-UNNAMED"
