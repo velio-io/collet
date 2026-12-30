@@ -8,7 +8,8 @@
   (:import
    [clojure.lang ExceptionInfo]
    [java.nio.file FileVisitOption Files LinkOption Path]
-   [java.nio.file.attribute FileAttribute]))
+   [java.nio.file.attribute FileAttribute]
+   [java.util.concurrent Callable CyclicBarrier Executors TimeUnit]))
 
 
 (defn- temporary-store-path
@@ -621,6 +622,51 @@
         (is (= #{fetch-id load-id} (set (map :task/id tasks))))
         (is (= 1 @queries))
         (is (zero? @pulls))))))
+
+
+(deftest task-runs-read-one-snapshot-during-concurrent-writes
+  (with-store [db]
+    (let [run-id      (random-uuid)
+          tasks       (mapv (fn [name]
+                              {:task/id         (random-uuid)
+                               :task/name       name
+                               :task/status     :running
+                               :task/created-at 1})
+                            [:fetch :load])
+          write-pair! (fn [n]
+                        (d/transact! (:conn db)
+                          (mapv (fn [task] [:db/add [:task/id (:task/id task)] :task/retry-count n]) tasks)))
+          read-pair   #(mapv :task/retry-count (store/get-task-runs db run-id))
+          gate        (CyclicBarrier. 2)
+          rounds      200]
+      (store/save-pipeline! db {} pipeline-v1)
+      (store/create-run! db
+                         {:run/id         run-id
+                          :run/pipeline   {:pipeline/name :orders :pipeline/version 1}
+                          :run/status     :running
+                          :run/created-at 1
+                          :run/started-at 1}
+                         tasks)
+      (write-pair! 0)
+      ;; Race each query against one atomic change. A snapshot can contain
+      ;; either pair, but never one counter from each side of the commit.
+      (with-open [pool (Executors/newVirtualThreadPerTaskExecutor)]
+        (let [reader (.submit pool
+                              ^Callable
+                              (fn []
+                                (mapv (fn [_]
+                                        (.await gate 5 TimeUnit/SECONDS)
+                                        (read-pair))
+                                      (range rounds))))]
+          (dotimes [n rounds]
+            (.await gate 5 TimeUnit/SECONDS)
+            (write-pair! (inc n)))
+          (let [pairs (.get reader 30 TimeUnit/SECONDS)]
+            (is (empty? (keep-indexed (fn [n pair]
+                                        (when-not (or (= [n n] pair) (= [(inc n) (inc n)] pair))
+                                          [n pair]))
+                                      pairs))))
+          (is (= [rounds rounds] (read-pair))))))))
 
 
 (deftest task-runs-include-all-inputs
