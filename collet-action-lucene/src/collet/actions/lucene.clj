@@ -4,6 +4,8 @@
    [clojure.string :as string]
    [clojure.walk :as walk]
    [collet.action :as action]
+   [collet.arrow]
+   [collet.stream :as stream]
    [collet.utils :as utils]
    [malli.core :as m]
    [malli.error :as me]
@@ -375,11 +377,14 @@
 (defn- index-datasets!
   "Indexes a sequence of datasets into the writer"
   [^IndexWriter writer datasets opts stats-atom]
-  (doseq [[batch-idx dataset] (map-indexed vector datasets)]
-    (let [batch-opts (assoc opts
-                       :source-id
-                       (or (:source-id opts) (str "batch-" batch-idx)))]
-      (index-dataset! writer dataset batch-opts stats-atom))))
+  (stream/with-cursor [cursor datasets]
+    (let [logical (collet.arrow/batch-reader (stream/reader-meta cursor))]
+      (stream/reduce-batches
+       (fn [idx batch]
+         (index-dataset! writer (logical batch) (if (:source-id opts) opts (assoc opts :source-id (str "batch-" idx))) stats-atom)
+         (inc idx))
+       0
+       cursor))))
 
 
 ;; ========================================
@@ -524,7 +529,7 @@
   [{:keys [index-path input docs-path] :as opts}]
   (let [start-time (System/currentTimeMillis)
         stats-atom (atom {:indexed 0 :failed 0 :skipped 0 :errors []})
-        data       (or input docs-path)
+        data       (stream/writer-input (or input docs-path))
         index-opts (select-keys opts [:ram-buffer-mb :open-mode :analyzer])]
 
     (when-not data
@@ -536,13 +541,12 @@
         (and (string? data) (.exists (io/file data)))
         (walk-and-index writer data opts stats-atom)
 
-        ;; Empty collection - no-op
-        (and (sequential? data) (empty? data))
-        @stats-atom
-
-        ;; Sequence of datasets
+        ;; A tagged view can be empty. Let the indexing cursor find EOF.
         (utils/ds-seq? data)
         (index-datasets! writer data opts stats-atom)
+
+        (and (sequential? data) (empty? data))
+        @stats-atom
 
         ;; Single dataset
         (ds/dataset? data)

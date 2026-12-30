@@ -5,9 +5,13 @@
    [collet.actions.slicer :as slicer]
    [collet.arrow :as arrow]
    [collet.core :as sut]
+   [collet.schema :as schema]
+   [collet.stream :as stream]
    [collet.test-fixtures :as tf]
    [collet.utils :as utils]
-   [tech.v3.dataset :as ds]))
+   [tech.v3.dataset :as ds])
+  (:import [java.lang.ref Reference]
+           [java.util.concurrent Executors RejectedExecutionException ThreadFactory]))
 
 
 (use-fixtures :once (tf/instrument! 'collet.core))
@@ -338,24 +342,285 @@
                  (map :title result))))))))
 
 
+(defn- run-parallel [items f]
+  (sut/execute-task
+   {:name     :process-items
+    :parallel {:items [:state :items] :threads 2}
+    :actions  [{:name      :visit
+                :type      :custom
+                :selectors {'item [:$parallel/item]}
+                :params    ['item]
+                :fn        f}]}
+   {}
+   {:state {:items items}}))
+
+
+(deftest parallel-reader-outlives-the-last-worker
+  ;; The final worker holds a value backed by the input reader. EOF, a
+  ;; sibling failure or coordinator cancellation must not revoke that value.
+  (doseq [where [:handle :batch :untyped :managed-rows :plain-rows]
+          stop  [:eof :sibling :interrupt :pull]]
+    (testing (str where " " stop)
+      (let [started       (promise)
+            producer-done (promise)
+            caller        (promise)
+            interrupted   (promise)
+            release       (promise)
+            closed        (promise)
+            events        (atom [])
+            visits        (atom [])
+            columns       (stream/schema-meta {} (schema/infer [{:id 1 :tags ["ok"]}]))
+            cell          (eduction (map (fn [_] (if (realized? closed) :expired :read))) [1])
+            rows          (cond-> [{:id 1 :tags cell}]
+                            (= :sibling stop) (conj {:id 2 :tags ["other"]}))
+            batch         (cond-> (ds/->dataset rows)
+                            (= :batch where) (vary-meta merge columns))
+            tail          (lazy-seq
+                           (when-not (= stop :sibling) (deliver producer-done :eof))
+                           (when (= stop :pull) (throw (ex-info "pull failed" {})))
+                           nil)
+            close         #(do (swap! events conj :close) (deliver closed true))
+            source        (case where
+                            :managed-rows (stream/managed-seq #(concat rows tail) {} close)
+                            :plain-rows (with-meta (concat rows tail) {:collet/close close})
+                            (stream/view #(with-meta (cons batch tail) {:collet/close close})
+                                         (when (= :handle where) columns)))
+            visit         (fn [{:keys [id tags]}]
+                            (swap! visits conj id)
+                            (if (= 2 id)
+                              (do (deref started 5000 nil)
+                                  (deliver producer-done :sibling)
+                                  (throw (ex-info "sibling failed" {})))
+                              (do
+                                (deliver started true)
+                                (try
+                                  (try (deref release 10000 ::timeout)
+                                       (catch InterruptedException _
+                                         (deliver interrupted true)
+                                         (deref release 10000 ::timeout)))
+                                  (swap! events conj (first tags))
+                                  id
+                                  (finally (swap! events conj :exit))))))
+            result        (future
+                           (deliver caller (Thread/currentThread))
+                           (try (run-parallel source visit)
+                                (catch Exception e e)))]
+        (try
+          (is (true? (deref started 5000 false)))
+          (is (= (if (= stop :sibling) :sibling :eof) (deref producer-done 5000 ::timeout)))
+          (when (= stop :interrupt)
+            (.interrupt ^Thread @caller)
+            (is (true? (deref interrupted 5000 false))))
+          ;; Give the coordinator an opportunity to close while the worker is blocked.
+          (deref closed 100 nil)
+          (deliver release true)
+          (let [out (deref result 5000 ::timeout)]
+            (case stop
+              :eof (is (= [1] out))
+              :interrupt (is (instance? InterruptedException out))
+              (:pull :sibling) (is (some #(= (if (= stop :pull) "pull failed" "sibling failed") (ex-message %))
+                                         (take-while some? (iterate ex-cause (when (instance? Throwable out) out)))))))
+          (is (= (map :id rows) (sort @visits)))
+          (is (= [:read :exit :close] @events))
+          (finally
+           (deliver release true)
+           (deref result 5000 nil)))))))
+
+
+(deftest parallel-input-outlives-accepted-work
+  (doseq [threads [1 5]]
+    (let [events (atom [])
+          tags   (eduction (map #(do (swap! events conj :visit) %)) ["one"])
+          source (stream/view (tf/tracked-reader events [(ds/->dataset {:tags [tags]})]) {})]
+      (is (= [["one"]] (#'sut/parallel-input source threads (comp vec :tags))))
+      (is (= [:open :read :visit :close] @events))))
+  (testing "a rejected second submission still waits for the first worker"
+    (let [events   (atom [])
+          source   (stream/view (tf/tracked-reader events [(ds/->dataset {:id [1 2 3]})]) {})
+          failure  (RejectedExecutionException. "rejected")
+          attempts (atom 0)
+          started  (promise)
+          refused  (promise)
+          release  (promise)
+          factory  (reify
+                    ThreadFactory
+                    (newThread [_ job]
+                      (if (= 1 (swap! attempts inc))
+                        (.unstarted (Thread/ofVirtual) job)
+                        (do (deliver refused true) (throw failure)))))
+          visit    (fn [_]
+                     (deliver started true)
+                     (deref release 10000 nil)
+                     (swap! events conj :exit))]
+      (with-redefs [sut/worker-pool (fn [n] (Executors/newFixedThreadPool n factory))]
+        (let [result (future (try (#'sut/parallel-input source 2 visit) (catch Throwable t t)))]
+          (try
+            (is (true? (deref started 5000 false)))
+            (is (true? (deref refused 5000 false)))
+            (is (= [:open :read] @events))
+            (finally (deliver release true)))
+          (is (identical? failure (deref result 5000 nil)))
+          (is (= [:open :read :exit :close] @events)))))))
+
+
+(deftest parallel-worker-results-belong-to-the-task
+  (let [events (atom [])
+        source (stream/view (tf/tracked-reader events [(ds/->dataset [{:id 1}])]) {})
+        visit  (fn [{:keys [id]}]
+                 (stream/managed-seq (constantly [id]) {} #(swap! events conj :result)))]
+    (stream/with-resources
+     (let [[result] (run-parallel source visit)]
+       (is (= [:open :read :close] @events))
+       (is (= 1 (first result)))))
+    (is (= [:open :read :close :result] @events))))
+
+
+(deftest parallel-traverses-items-once
+  (doseq [items [[{:id 2} {:id 1}]
+                 [(ds/->dataset []) (ds/->dataset {:id [2 1]})]
+                 []]]
+    (let [opens  (atom 0)
+          seen   (atom [])
+          result (run-parallel (tf/counted-input opens items)
+                               (fn [item] (swap! seen conj (:id item)) (:id item)))]
+      (is (= (if (seq items) [2 1] []) result))
+      (is (= (frequencies result) (frequencies @seen)))
+      (is (= 1 @opens)))))
+
+
+(deftest parallel-decodes-only-physical-items
+  (let [columns  {:version 1
+                  :fields  [{:key :id :name "external" :type :int32}
+                            {:key :valid :name "flag" :type :boolean}]}
+        batch    (ds/->dataset {:external [2 1] :flag [1 0]})
+        expected [{:id 2 :valid true} {:id 1 :valid false}]
+        m        (stream/declared-meta columns)]
+    (doseq [where [:reader :batch :handle :single]]
+      (let [events (atom [])
+            open   (tf/tracked-reader events [(cond-> batch (= where :batch) (vary-meta merge m))])
+            source (if (= where :single)
+                     (vary-meta batch merge m)
+                     (stream/view #(cond-> (open) (= where :reader) (vary-meta merge m))
+                                  (when (= where :handle) m)))]
+        (is (= expected (run-parallel source identity)) (name where))
+        (is (= (if (= where :single) [] [:open :read :close]) @events))))
+    (let [logical (stream/view (constantly [(ds/->dataset expected)]) (stream/schema-meta {} columns))]
+      (with-redefs [arrow/row-decoder (fn [_] (throw (ex-info "already logical" {})))]
+        (is (= expected (run-parallel logical identity)))))))
+
+
+(deftest parallel-failed-decoder-preparation-closes-before-pulling
+  (let [events (atom [])
+        m      (stream/declared-meta {:version 1 :fields [{:key :id :name "external" :type :int32}]})
+        open   (tf/tracked-reader events (repeat 6 (ds/->dataset {:external [1]})))
+        source (stream/managed-view #(vary-meta (open) merge m) {})]
+    (try
+      (stream/with-resources
+       (with-redefs [arrow/row-decoder (fn [_] (throw (ex-info "Preparation failed" {})))]
+         (is (thrown-with-msg? Exception #"Preparation failed" (run-parallel source identity))))
+       (is (= [:open :close] @events))
+       (is (= 6 (count source))))
+      (finally (stream/close! source)))))
+
+
+(deftest parallel-waits-for-branches-when-input-realization-fails
+  (let [started      (promise)
+        input-failed (promise)
+        release      (promise)
+        finished     (promise)
+        disposed     (promise)
+        failure      (ex-info "Parallel input failed" {})
+        items        (cons :first
+                           (lazy-seq
+                            (when (deref started 5000 nil)
+                              (deliver input-failed true))
+                            (throw failure)))
+        task         {:name     :parallel-input-failure
+                      :parallel {:items [:state :items]}
+                      :actions  [{:name :wait
+                                  :type :custom
+                                  :fn   (fn []
+                                          (let [[owner _] (stream/owned #(deliver disposed (realized? finished)))]
+                                            (deliver started owner)
+                                            (try (deref release 10000 ::timeout)
+                                                 (finally (deliver finished true)))))}]}
+        result       (future
+                      (try (stream/with-resources
+                            (sut/execute-task task {} {:state {:items items}}))
+                           (catch Exception e e)))]
+    (try
+      (is (true? (deref input-failed 5000 false)))
+      (is (= ::running (deref result 100 ::running)))
+      (is (not (realized? disposed)))
+      (deliver release true)
+      (is (identical? failure (deref result 5000 ::timeout)))
+      (is (= true (deref disposed 1000 ::timeout)))
+      (finally
+       (deliver release true)
+       (deref finished 5000 ::timeout)
+       (deref result 5000 ::timeout)
+       (Reference/reachabilityFence started)))))
+
+
+(deftest parallel-interrupts-and-waits-for-branches-on-cancellation
+  (let [caller      (promise)
+        started     (promise)
+        interrupted (promise)
+        release     (promise)
+        finished    (promise)
+        disposed    (promise)
+        task        {:name     :parallel-cancellation
+                     :parallel {:range {:end 1}}
+                     :actions  [{:name :wait
+                                 :type :custom
+                                 :fn   (fn []
+                                         (deliver started true)
+                                         (try
+                                           (deref release 10000 ::timeout)
+                                           (catch InterruptedException _
+                                             (deliver interrupted true)
+                                             (deref release 10000 ::timeout))
+                                           (finally (deliver finished true))))}]}
+        result      (future
+                     (deliver caller (Thread/currentThread))
+                     (try (stream/with-resources
+                           (let [[owner _] (stream/owned #(deliver disposed (realized? finished)))]
+                             (try (sut/execute-task task {})
+                                  (finally (Reference/reachabilityFence owner)))))
+                          (catch Exception e e)))]
+    (try
+      (when (is (true? (deref started 5000 false)))
+        (.interrupt ^Thread @caller)
+        (is (true? (deref interrupted 3000 false)))
+        (is (= ::running (deref result 100 ::running)))
+        (is (not (realized? disposed))))
+      (deliver release true)
+      (is (instance? InterruptedException (deref result 5000 ::timeout)))
+      (is (= true (deref disposed 1000 ::timeout)))
+      (finally
+       (deliver release true)
+       (deref finished 5000 ::timeout)
+       (deref result 5000 ::timeout)))))
+
+
 (deftest arrow-task-result-batching-test
-  (let [schema (arrow/normalize-schema
+  (let [schema (schema/normalize
                 {:version 1
                  :fields  [{:key :id :name "id" :type :int64}]})
         rows   (with-meta (map #(hash-map :id %) (range 8200))
-                          {:arrow-columns schema})
+                          (stream/declared-meta schema))
         result (sut/handle-task-result :lazy-rows rows {:use-arrow true :keep-result true})
         data   (sut/arrow->dataset result)]
     (is (sut/arrow-task-result? result))
     (is (= [4096 4096 8] (mapv ds/row-count data)))
     (is (= {:id 0} (first (ds/rows (first data)))))
     (is (= {:id 8199} (last (ds/rows (last data)))))
-    (is (= schema (:arrow-columns (meta data)))))
-  (let [schema  (arrow/normalize-schema
+    (is (= schema (stream/schema data))))
+  (let [schema  (schema/normalize
                  {:version 1
                   :fields  [{:key :id :name "id" :type :int64}]})
         batches (with-meta [[] [{:id 1} {:id 2}] [] [{:id 3}]]
-                           {:arrow-columns schema})
+                           (stream/declared-meta schema))
         result  (sut/handle-task-result :batched-rows batches {:use-arrow true :keep-result true})]
     (is (= [2 1] (mapv ds/row-count (sut/arrow->dataset result)))))
   (let [error (try
@@ -374,7 +639,7 @@
     (is (not (sut/arrow-task-result? result)))
     (is (= [{:json {:a 1}}] (vec result)))
     (is (true? (-> result meta :collet.arrow/skip-conversion?))))
-  (let [schema   (arrow/normalize-schema
+  (let [schema   (schema/normalize
                   {:version 1
                    :fields  [{:key :id :name "id" :type :int64}]})
         view     (with-meta [(ds/->dataset [{:id 1}])
@@ -386,11 +651,11 @@
     (is (= [1 2] (mapv ds/row-count datasets)))
     (is (= [{:id 1} {:id 2} {:id 3}]
            (vec (mapcat ds/rows datasets))))
-    (is (= schema (:arrow-columns (meta datasets))))))
+    (is (= schema (stream/schema datasets)))))
 
 
 (deftest arrow-task-result-consumer-test
-  (let [schema   (arrow/normalize-schema
+  (let [schema   (schema/normalize
                   {:version 1
                    :fields  [{:key :id :name "id" :type :int64}
                              {:key    :profile
@@ -409,7 +674,7 @@
                              {:id      2
                               :profile nil
                               :events  []}]
-                            {:arrow-columns schema})
+                            (stream/declared-meta schema))
         result   (sut/handle-task-result :nested-rows rows {:use-arrow true :keep-result true})
         datasets (sut/arrow->dataset result)
         mapped   (mapper/map-sequence {:sequence datasets} nil)
@@ -418,7 +683,7 @@
             :profile {:name "Ada" :score 7}
             :events  [{:kind "created"}]}
            (:current mapped)))
-    (is (= schema (:arrow-columns (meta sliced))))
+    (is (= schema (stream/schema sliced)))
     (is (= [{:id      1
              :profile {:name "Ada" :score 7}
              :events  [{:kind "created"}]}
@@ -522,3 +787,70 @@
                    ex-cause
                    ex-message)))
     (is (= [[]] (:params (ex-data error))))))
+
+
+(deftest action-failure-does-not-reopen-a-live-parameter
+  (let [opens  (atom 0)
+        source (stream/view #(do (swap! opens inc) (throw (ex-info "unexpected read" {}))) {})
+        cause  (ex-info "original failure" {})
+        action {:name      :fail
+                :type      :custom
+                :params    ['input]
+                :selectors {'input [:state :live]}
+                :fn        (fn [_] (throw cause))}
+        error  (try (sut/execute-action action {} {:state {:live source}})
+                    (catch Exception e e))]
+    (is (identical? cause (ex-cause error)))
+    (is (zero? @opens))))
+
+
+(deftest parallel-limits-outstanding-work-and-preserves-order
+  (let [started (java.util.concurrent.CountDownLatch. 2)
+        release (promise)
+        extra   (promise)
+        events  (atom [])
+        source  (stream/view
+                 #(with-meta
+                    (iteration (fn [i] (when (< i 16) i))
+                               :initk 0
+                               :kf inc
+                               :vf (fn [i]
+                                     (when (= i 2) (deliver extra true))
+                                     (ds/->dataset {:id [i]})))
+                    {:collet/close (fn [] (swap! events conj :closed))})
+                 {})
+        output  (future (run-parallel source
+                                      (fn [{:keys [id]}]
+                                        (.countDown started)
+                                        (deref release 5000 nil)
+                                        id)))]
+    (try
+      (is (.await started 3 java.util.concurrent.TimeUnit/SECONDS))
+      (is (false? (deref extra 150 false)))
+      (is (empty? @events))
+      (deliver release true)
+      (is (= (range 16) (deref output 5000 ::timeout)))
+      (is (= [:closed] @events))
+      (finally (deliver release true) (deref output 5000 nil)))))
+
+
+(deftest parallel-branch-failure-stops-reading
+  (let [pulls  (atom 0)
+        source (stream/view #(iteration (fn [i] (when (< i 100) i))
+                                        :initk 0
+                                        :kf inc
+                                        :vf (fn [i] (swap! pulls inc) (ds/->dataset {:id [i]})))
+                            {})]
+    (is (thrown? Exception (run-parallel source (fn [_] (throw (ex-info "failed" {}))))))
+    (is (<= 1 @pulls 2))))
+
+
+(deftest parallel-reuses-the-first-free-slot
+  (let [third  (promise)
+        output (run-parallel (range 4)
+                             (fn [item]
+                               (case item
+                                 0 (deref third 3000 ::timeout)
+                                 2 (do (deliver third 0) 2)
+                                 item)))]
+    (is (= [0 1 2 3] output))))

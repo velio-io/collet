@@ -10,8 +10,13 @@ ordinary synchronous chat and non-chat operations. Successful response parsing i
 outside the retry loop. Authentication, invalid input, exhausted credits and
 malformed successful responses are not blindly replayed.
 
-Run `bb dev:llm-sdk` from the repository root before starting development. The
-script clones upstream revision `2f3c4260e0bc2c2a9bb55407db3bdd4579f5336e`, applies
+The root `:dev` alias in [`deps.edn`](../deps.edn) resolves the patched SDK from
+the pinned GitHub fork when starting `clojure -M:dev:nrepl`. Maven POM generation
+omits Git dependencies, so the Maven build requires a Maven coordinate.
+
+Run `bb dev:llm-sdk` before LLM package tests, Workbench catalogue generation, or
+artifact builds that use the LLM package. The script clones upstream revision
+`2f3c4260e0bc2c2a9bb55407db3bdd4579f5336e`, applies
 the patch, runs the SDK's offline suite and installs
 `net.clojars.deadmeme5441/clojure-llm-sdk 0.6.4-collet.1-SNAPSHOT` locally. This
 coordinate is a development build, **not a published release**. Existing upstream

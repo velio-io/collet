@@ -21,6 +21,7 @@
   "transact!"        :arg1-body
   "ml/trace"         :arg1-body
   "with-transaction" :binding
+  "with-cursor"      :binding
   "with-store"       :binding}
 
  :remove  {:fn-force-nl #{:noarg1-body}}

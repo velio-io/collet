@@ -4,6 +4,7 @@
             [collet.core :as collet]
             [collet.runtime :as runtime]
             [collet.store :as store]
+            [collet.stream :as stream]
             [collet.utils :as utils]
             [collet.workbench.data :as data]
             [collet.workbench.diagnostics :as diagnostics]
@@ -54,18 +55,18 @@
 
 (defn- capture! [app {:keys [result params] :as event}]
   (when-not @(:closed? app)
-    (let [preview (data/observation-preview result)
-          inputs  (when (contains? event :params) (data/observation-preview params))
-          sample  (cond-> (assoc (select-keys event [:session-id :run-id :task :action :execution-id])
-                            :result (data/observed-value result)
-                            :preview preview)
-                    inputs (assoc :params
-                             (data/observed-value params) :input-preview
-                             inputs))]
+    (let [{:keys [value preview]} (data/observe result)
+          inputs (when (contains? event :params) (data/observe params))
+          sample (cond-> (assoc (select-keys event [:session-id :run-id :task :action :execution-id])
+                           :result value
+                           :preview preview)
+                   inputs (assoc :params
+                            (:value inputs) :input-preview
+                            (:preview inputs)))]
       (swap! (:inspect-values app) #(vec (take-last 64 (conj % sample))))
       (emit! app
              (cond-> (assoc (data/safe-value (dissoc event :params :result)) "preview" preview)
-               inputs (assoc "inputs" inputs))))))
+               inputs (assoc "inputs" (:preview inputs)))))))
 
 
 (defn- publish! [app {:keys [session-id run-id execution-id] :as event}]
@@ -88,21 +89,13 @@
         callback (fn [task]
                    (when-let [app @app-ref]
                      (when (= :completed (:task/status task))
-                       (let [value (if (:task/output task)
-                                     (collet/read-output (:ctx app) (:task/output task))
-                                     (some-> (get @(:runs (:ctx app)) (:task/run task))
-                                             :results
-                                             deref
-                                             (get (:task/name task))
-                                             :output/value))]
-                         (try
-                           (let [sample (if (:task/output task) (data/preview value) (data/observation-preview value))]
-                             (swap! (:run-samples app)
-                               (fn [samples]
-                                 (let [samples (assoc samples [(:task/run task) (:task/name task)] sample)]
-                                   ;; Samples are an in-memory convenience; durable run metrics do not depend on them.
-                                   (if (> (count samples) 128) (dissoc samples (first (keys samples))) samples)))))
-                           (finally (when-let [close (:collet/close (meta value))] (close))))))
+                       (let [consume (if (:task/output task) data/preview data/observation-preview)
+                             sample  (execution/with-task-value (:ctx app) task consume)]
+                         (swap! (:run-samples app)
+                           (fn [samples]
+                             (let [samples (assoc samples [(:task/run task) (:task/name task)] sample)]
+                               ;; Durable run metrics do not depend on these samples.
+                               (if (> (count samples) 128) (dissoc samples (first (keys samples))) samples))))))
                      (diagnostics/observe! app
                                            {:run-id (:task/run task)
                                             :task   (:task/name task)
@@ -397,7 +390,10 @@
   (let [output (runtime/scratch-output! (:scratch-dir app) (:spec @a) task result)]
     (try
       (let [value   (runtime/read-scratch-output output)
-            preview (assoc (data/preview value) :representation (:representation output))]
+            sample  (if (and (nil? (:artifact output)) (stream/deferred? value) (not (seq? value)))
+                      (data/observation-preview value)
+                      (data/preview value))
+            preview (assoc sample :representation (:representation output))]
         (change-session! a
                          update-in
                          [:tasks (:name task)]
@@ -448,52 +444,55 @@
            :config-revision (:config-revision s)})
         (emit! app {:kind "session" :session-id (str id) :task (data/label name) :status "running"})
         (try
-          (ml/with-context trace
-                           (if (= mode "task")
-                             (let [compiled (execution/task eval-ctx prepared identity sample!)
-                                   result   ((:task-fn compiled) base)
-                                   preview  (task-output! app a compiled result)]
-                               (swap! a update-in
-                                 [:tasks name]
-                                 merge
-                                 {:status :completed :preview preview :inputs (data/observation-preview input-values) :actions {}}))
-                             (let [setup   (if (and (= mode "action") (pos? index))
-                                             (:setup-context entry)
-                                             (collet/execute-actions
-                                              (execution/steps eval-ctx (:setup prepared) identity sample!)
-                                              base))
-                                   initial (if (and (= mode "action") (pos? index))
-                                             (get-in entry [:steps (dec index)])
-                                             setup)
-                                   indexes (if (= mode "action") [index] (range (inc index)))]
-                               (swap! a update-in [:tasks name] merge {:setup-context setup :setup-preview (data/observation-preview (:state setup))})
-                               (loop [context   initial
-                                      remaining (seq indexes)]
-                                 (when-let [i (first remaining)]
-                                   (let [action   (nth actions i)
-                                         context' (collet/execute-actions (execution/steps eval-ctx [action] identity sample!) context)
-                                         value    (get-in context' [:state (:name action)])]
-                                     (swap! a (fn [state]
-                                                (-> state
-                                                    (update-in [:tasks name :steps] (fnil conj []) context')
-                                                    (assoc-in [:tasks name :actions (:name action)]
-                                                              {:index                 i
-                                                               :sourceRevision        (:source-revision s)
-                                                               :configurationRevision (:config-revision s)
-                                                               :status                "completed"
-                                                               :preview               (data/preview value)
-                                                               :inputs                (data/preview (select-keys context [:inputs :state]))})
-                                                    (assoc-in [:tasks name :context] context'))))
-                                     (recur context' (next remaining)))))
-                               (let [context   (get-in @a [:tasks name :context])
-                                     complete? (= (count actions) (count (get-in @a [:tasks name :steps])))
-                                     result    (when complete? ((collet/extract-data-fn eval-ctx prepared) context))]
-                                 (swap! a update-in
-                                   [:tasks name]
-                                   merge
-                                   {:status  (if complete? :completed :partial)
-                                    :preview (data/preview (get-in context [:state (:name (nth actions index))]))})
-                                 (when complete? (task-output! app a (assoc prepared :spec prepared) result))))))
+          (ml/with-context
+           trace
+           (if (= mode "task")
+             (let [compiled (execution/task eval-ctx prepared identity sample!)
+                   result   ((:task-fn compiled) base)
+                   preview  (task-output! app a compiled result)]
+               (swap! a update-in
+                 [:tasks name]
+                 merge
+                 {:status :completed :preview preview :inputs (data/observation-preview input-values) :actions {}}))
+             (let [setup   (if (and (= mode "action") (pos? index))
+                             (:setup-context entry)
+                             (collet/execute-actions
+                              (execution/steps eval-ctx (:setup prepared) identity sample!)
+                              base))
+                   initial (if (and (= mode "action") (pos? index))
+                             (get-in entry [:steps (dec index)])
+                             setup)
+                   indexes (if (= mode "action") [index] (range (inc index)))]
+               (swap! a update-in [:tasks name] merge {:setup-context setup :setup-preview (data/observation-preview (:state setup))})
+               (loop [context   initial
+                      remaining (seq indexes)]
+                 (when-let [i (first remaining)]
+                   (let [action   (nth actions i)
+                         context' (collet/execute-actions (execution/steps eval-ctx [action] identity sample!) context)
+                         value    (get-in context' [:state (:name action)])
+                         preview  (data/observation-preview value)
+                         inputs   (data/observation-preview (select-keys context [:inputs :state]))]
+                     (swap! a (fn [state]
+                                (-> state
+                                    (update-in [:tasks name :steps] (fnil conj []) context')
+                                    (assoc-in [:tasks name :actions (:name action)]
+                                              {:index                 i
+                                               :sourceRevision        (:source-revision s)
+                                               :configurationRevision (:config-revision s)
+                                               :status                "completed"
+                                               :preview               preview
+                                               :inputs                inputs})
+                                    (assoc-in [:tasks name :context] context'))))
+                     (recur context' (next remaining)))))
+               (let [context   (get-in @a [:tasks name :context])
+                     complete? (= (count actions) (count (get-in @a [:tasks name :steps])))
+                     result    (when complete? ((collet/extract-data-fn eval-ctx prepared) context))]
+                 (swap! a update-in
+                   [:tasks name]
+                   merge
+                   {:status  (if complete? :completed :partial)
+                    :preview (get-in @a [:tasks name :actions (:name (nth actions index)) :preview])})
+                 (when complete? (task-output! app a (assoc prepared :spec prepared) result))))))
           (swap! a update :revision inc)
           (emit! app
                  {:kind       "session"
@@ -613,7 +612,7 @@
                   (store/get-task-runs (:store (:ctx app)) id))
         ref (:task/output t)]
     (if (and ref (contains? @(:handles app) id))
-      (try {:available true :preview (data/preview (collet/read-output (:ctx app) ref))}
+      (try {:available true :preview (stream/call-with-close (collet/read-output (:ctx app) ref) data/preview)}
            (catch Exception _ {:available false :reason "Output has been released."}))
       {:available false :reason "Output was not retained, or belongs to a previous app session."})))
 

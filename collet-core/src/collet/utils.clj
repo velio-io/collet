@@ -2,6 +2,7 @@
   (:require
    [clojure.string :as string]
    [clojure.walk :as walk]
+   [collet.stream :as stream]
    [malli.core :as m]
    [sci.core :as sci]
    [tech.v3.dataset :as ds])
@@ -102,10 +103,10 @@
 
 
 (defn ds-seq?
+  "Recognize a tagged handle or an already inspected dataset sequence."
   [data]
-  (or (-> data meta :ds-seq)
-      (and (sequential? data)
-           (ds/dataset? (first data)))))
+  (or (stream/batch-source? data)
+      (and (or (vector? data) (seq? data)) (ds/dataset? (first data)))))
 
 
 (defn make-dataset
@@ -131,6 +132,8 @@
   (walk/prewalk
    (fn [x]
      (cond
+       ;; Error reporting must never repeat an action or mask its exception.
+       (and (stream/deferred? x) (not (vector? x))) "<deferred sequence>"
        (ds-seq? x) (if-let [batch (first x)]
                      (list (ds/select-rows batch (range (min 100 (ds/row-count batch)))))
                      [])

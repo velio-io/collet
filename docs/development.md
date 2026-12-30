@@ -5,6 +5,10 @@ Collet is a Clojure CLI workspace resolved by Kmono 4.12.3. Shared root-only
 live in `test-fixtures/`, and each public or deployable package declares its
 artifact contract in its own `deps.edn` under `:collet/artifact`.
 
+For actions that read, transform or write datasets, see the
+[batch streaming developer guide](batch-streaming.md). It covers cursor
+lifetimes, schema propagation, memory budgets and cross-package tests.
+
 ## Prerequisites
 
 - JDK 25 or newer. CI runs on JDK 25. Java 25 is the new minimum supported
@@ -23,10 +27,10 @@ artifact contract in its own `deps.edn` under `:collet/artifact`.
 The workspace pins Kmono and its CLI to 4.12.3, Kaven to 1.0.0, and
 `tools.build` to 0.10.14.
 
-The generic LLM integration currently needs `bb dev:llm-sdk` before dependency
-resolution. This clones the pinned upstream checkout, applies the reviewed
-lifecycle patch, runs its offline tests and installs a distinct local snapshot.
-It does not publish. See [the SDK release gate](./llm-and-sparql.md#sdk-development-dependency).
+The root `:dev` alias loads the patched LLM SDK from a pinned GitHub commit.
+Run `bb dev:llm-sdk` to prepare the local Maven snapshot before LLM package
+tests, Workbench catalogue generation, or artifact builds that use the LLM
+package. See [the SDK release gate](./llm-and-sparql.md#sdk-development-dependency).
 
 ## Source and published dependencies
 
@@ -198,6 +202,31 @@ The first modular release is the exception: when no Kmono package tags exist, ev
 package is bootstrapped at `0.2.8`. Title-based increments apply after those initial
 package tags have been created. Always run `bb release:plan` before merging or
 releasing to confirm the exact affected packages and versions.
+
+## How task outputs are published
+
+A task output that another task needs, or that is marked `:keep-state`, is saved
+as an artifact. The order matters:
+
+1. Write the payload to a staging directory on the same filesystem as the final
+   one.
+2. Force it to disk, calculate its checksum and counts, then write the manifest
+   and validate both.
+3. Move the directory to its final place in one atomic step.
+4. Complete the task in the Store, which saves the reference to the artifact.
+
+Only the saved reference makes an output visible to other tasks. A crash before
+step 3 can leave staging files. A crash between steps 3 and 4 can leave a
+finished artifact that nothing refers to. Neither can be read by a pipeline.
+Cleaning them up is tracked in
+[#53](https://github.com/velio-io/collet/issues/53).
+
+When a run ends, the Store releases its artifacts first and the files are deleted
+afterwards. Artifacts marked `:keep-state` stay until their Context closes. Files
+that a pipeline writes to its own destination are never cleaned up.
+
+A retry can run an action again. Actions that change another system must be safe
+to repeat.
 
 ## Changing a package
 

@@ -1,4 +1,5 @@
 {:hooks   {:analyze-call {collet.action/defaction hooks.collet-action/defaction}}
- :lint-as {datalevin.core/with-transaction clojure.core/let}
+ :lint-as {datalevin.core/with-transaction clojure.core/let
+           collet.stream/with-cursor       clojure.core/let}
  :linters {:unresolved-var    {:exclude [datalevin.core/with-transaction]}
            :unresolved-symbol {:exclude [datalevin.core/with-transaction]}}}

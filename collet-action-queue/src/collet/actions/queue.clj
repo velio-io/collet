@@ -1,6 +1,8 @@
 (ns collet.actions.queue
   (:require
    [collet.action :as action]
+   [collet.arrow :as arrow]
+   [collet.stream :as stream]
    [collet.utils :as utils]
    [cues.queue :as q]
    [tech.v3.dataset :as ds]))
@@ -8,11 +10,8 @@
 
 (def queue-action-spec
   [:map
-   [:input
-    [:or map?
-     utils/dataset?
-     [:sequential map?]
-     [:sequential utils/dataset?]]]
+   ;; A deep sequential validator would open the reader before the first write.
+   [:input [:or map? utils/dataset? [:fn sequential?]]]
    [:queue-name :keyword]
    [:queue-path {:optional true} :string]
    [:roll-cycle {:optional true}
@@ -24,25 +23,30 @@
 (defn write-into-queue
   "Writes the input to the queue.
    Input can be a single message or a sequence of messages.
-   Message should a Clojure map."
+   Each message must be a Clojure map."
   {:malli/schema [:=> [:cat queue-action-spec]
                   :any]}
   [{::keys [appender] :keys [input]}]
-  (cond
-    (ds/dataset? input)
-    (doseq [message (ds/rows input)]
-      (q/write appender message))
+  (let [input (stream/writer-input input)]
+    (cond
+      (or (ds/dataset? input) (utils/ds-seq? input))
+      (stream/with-cursor [cursor input]
+        (let [logical (arrow/batch-reader (stream/reader-meta cursor))]
+          (doseq [batch   cursor
+                  message (ds/rows (logical batch))]
+            (q/write appender message))))
 
-    (utils/ds-seq? input)
-    (doseq [message (mapcat ds/rows input)]
-      (q/write appender message))
+      (sequential? input)
+      (stream/call-with-close
+       input
+       (fn [messages]
+         (doseq [message messages]
+           (when-not (map? message)
+             (throw (ex-info "Queue messages must be maps." {})))
+           (q/write appender message))))
 
-    (sequential? input)
-    (doseq [message input]
-      (q/write appender message))
-
-    :otherwise
-    (q/write appender input)))
+      :else
+      (q/write appender input))))
 
 
 (defn attach-queue

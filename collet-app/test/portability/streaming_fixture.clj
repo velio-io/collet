@@ -3,12 +3,13 @@
          '[charred.api :as json]
          '[clojure.edn :as edn]
          '[clojure.string :as str]
-         '[collet.actions.http :as http]
          '[collet.actions.s3 :as s3]
+         '[hato.client :as hato]
          '[llm.sdk.http :as sdk-http]
          '[collet.core :as collet]
          '[collet.workbench.execution :as execution]
          '[collet.store :as store]
+         '[collet.stream :as stream]
          '[collet.utils :as utils]
          '[tech.v3.dataset :as ds])
 
@@ -237,14 +238,14 @@
                                                                         :rows          (:task/output-records task)
                                                                         :artifactBytes (:task/output-bytes task)}))})]
     (try
-      (with-redefs [http/http-request transport
-                    sdk-http/request  (fn [request]
-                                        (let [response (transport request)]
-                                          (update response :body body-json)))
-                    s3/upload-file    (fn [{:keys [bucket file-name input]}]
-                                        (assert (str/includes? file-name (sha input)))
-                                        (swap! hits update :uploads (fnil inc 0))
-                                        {:bucket bucket :key file-name :etag "fixture-etag"})]
+      (with-redefs [hato/request     transport
+                    sdk-http/request (fn [request]
+                                       (let [response (transport request)]
+                                         (update response :body body-json)))
+                    s3/upload-file   (fn [{:keys [bucket file-name input]}]
+                                       (assert (str/includes? file-name (sha input)))
+                                       (swap! hits update :uploads (fnil inc 0))
+                                       {:bucket bucket :key file-name :etag "fixture-etag"})]
         ;; This heap probe runs against the workspace classpath. Fresh-process
         ;; portability tests separately resolve the example's pinned artifacts.
         (let [plan (collet/compile-pipeline (update spec :deps dissoc :coordinates))]
@@ -371,7 +372,7 @@
           (assert (= 1 @left-pass @right-pass))
           (assert (= size-n n))
           (java.lang.ref.Reference/reachabilityFence joined))
-        (finally ((:collet/close (meta joined))))))))
+        (finally (stream/close! joined))))))
 
 
 (try

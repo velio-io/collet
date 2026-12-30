@@ -6,10 +6,12 @@
             [collet.action :as action]
             [collet.actions.file :as file]
             [collet.actions.s3 :as s3]
-            [collet.artifact :as artifact]
+            [collet.actions.slicer :as slicer]
             [collet.core :as core]
+            [collet.parquet :as parquet]
             [collet.stream :as stream]
             [collet.test-containers :as containers]
+            [collet.test-fixtures :as tf]
             [tech.v3.dataset :as ds])
   (:import [com.sun.net.httpserver HttpHandler HttpServer]
            [java.io ByteArrayInputStream InputStream]
@@ -217,19 +219,19 @@
         closed    (atom 0)
         stopped   (atom 0)
         staged    (atom [])
-        open      artifact/open-parquet-batches]
+        open      parquet/open-batches]
     (try
       (file/write-into-file {:file-name (str source) :format :parquet :input (ds/->dataset {:id (range 5000)})})
-      (with-redefs [s3/make-client (constantly ::client)
-                    aws/stop       (fn [_] (swap! stopped inc))
-                    s3/invoke!     (fn [_ op _]
-                                     (is (= :GetObject op))
-                                     (swap! get-count inc)
-                                     {:Body (proxy [ByteArrayInputStream] [(Files/readAllBytes source)]
-                                              (close [] (swap! closed inc)))})
-                    artifact/open-parquet-batches (fn [path key-fn batch-size]
-                                                    (swap! staged conj path)
-                                                    (open path key-fn batch-size))]
+      (with-redefs [s3/make-client       (constantly ::client)
+                    aws/stop             (fn [_] (swap! stopped inc))
+                    s3/invoke!           (fn [_ op _]
+                                           (is (= :GetObject op))
+                                           (swap! get-count inc)
+                                           {:Body (proxy [ByteArrayInputStream] [(Files/readAllBytes source)]
+                                                    (close [] (swap! closed inc)))})
+                    parquet/open-batches (fn [path key-fn batch-size]
+                                           (swap! staged conj path)
+                                           (open path key-fn batch-size))]
         (let [options (assoc location
                         :key "report.PARQUET"
                         :as :batches
@@ -409,6 +411,49 @@
           (is (thrown? Exception (s3/upload-file {:aws-creds creds :bucket "source" :file-name "x" :input []})))
           (is (not (file/exists-file? {:path @staged})))))
       (finally (file/delete-file {:path path :recursive? true})))))
+
+
+(deftest staging-validates-before-opening-the-upload-client
+  (let [stage file/write-into-file]
+    (doseq [kind [:native :inferred :valid]]
+      (stream/with-resources
+       (let [events  (atom [])
+             path    (atom nil)
+             native? (= :native kind)
+             batches (if native?
+                       [(ds/new-dataset [(ds/new-column :id (long-array 0))]) (ds/->dataset {:id [1.5]})]
+                       [(ds/->dataset {:id (range 200)}) (ds/->dataset {:id [200]})])
+             columns {:version 1 :fields [{:key :id :name "id" :type :int64}]}
+             source  (stream/view (tf/tracked-reader events batches)
+                                  (if native? {} (stream/schema-meta {} columns)))
+             input   (if native?
+                       source
+                       (slicer/do-map-with source
+                                           {:with (fn [{:keys [id]}]
+                                                    {:tags (tf/single-use-input
+                                                            (if (and (= kind :inferred) (= 200 id))
+                                                              ["x" 42]
+                                                              ["x" "y"]))})}))
+             upload  #(s3/upload-file {:bucket    "source"
+                                       :aws-creds creds
+                                       :file-name "items.parquet"
+                                       :input     input
+                                       :format    :parquet})]
+         (with-redefs [file/write-into-file (fn [opts] (reset! path (:file-name opts)) (stage opts))
+                       s3/make-client       (fn [& _] (swap! events conj :client) ::client)
+                       aws/stop             (fn [_] (swap! events conj :stop))
+                       s3/invoke!           (fn [_ op req]
+                                              (swap! events conj op)
+                                              (is (pos? (alength (.readAllBytes ^InputStream (:Body req)))))
+                                              {:ETag "written"})]
+           (case kind
+             :native (is (thrown? clojure.lang.ExceptionInfo (upload)))
+             :inferred (is (= [[:tags 1] :mixed-values]
+                              (try (upload)
+                                   (catch clojure.lang.ExceptionInfo e ((juxt :path :reason) (ex-data e))))))
+             :valid (is (= "written" (:etag (upload)))))
+           (is (= (cond-> [:open :read :read :close] (= :valid kind) (into [:client :PutObject :stop])) @events))
+           (is (not (.exists (io/file @path))))))))))
 
 
 (deftest multipart-batches-abort-on-part-failure

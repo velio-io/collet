@@ -12,7 +12,7 @@
                [:report-dir {:optional true :default "./reports"} [:string {:min 1}]]]
  :tasks
  [{:name :repositories
-   :arrow-columns [[:name "name" :string]]
+   :arrow-columns {:version 1 :fields [{:key :name :name "name" :type :string}]}
    :actions
    [{:name              :list-repositories
      :type              :collet.actions.http/request
@@ -40,11 +40,12 @@
   {:name          :pull-requests
    :inputs        [:repositories]
    :state-format  :flatten
-   :arrow-columns [[:id "id" :int64]
-                   [:user-id "user-id" :string]
-                   [:year-month "year-month" :string]
-                   [:merged-id "merged-id" :int64]
-                   [:merge-seconds "merge-seconds" :int64]]
+   :arrow-columns {:version 1
+                   :fields  [{:key :id :name "id" :type :int64}
+                             {:key :user-id :name "user-id" :type :string}
+                             {:key :year-month :name "year-month" :type :string}
+                             {:key :merged-id :name "merged-id" :type :int64}
+                             {:key :merge-seconds :name "merge-seconds" :type :int64}]}
    :iterator      {:next [:true? [:$mapper/has-next-item]]}
    :actions
    [{:name      :each-repository
@@ -99,8 +100,9 @@
   {:name          :total-prs-by-member
    :inputs        [:pull-requests]
    :keep-state    true
-   :arrow-columns [[:user-id "user-id" :string]
-                   [:pulls-count "pulls-count" :int64]]
+   :arrow-columns {:version 1
+                   :fields  [{:key :user-id :name "user-id" :type :string}
+                             {:key :pulls-count :name "pulls-count" :type :int64}]}
    :return        [:state :report]
    :actions
    [{:name      :report
@@ -123,9 +125,10 @@
   {:name          :monthly-prs-by-member
    :inputs        [:pull-requests]
    :keep-state    true
-   :arrow-columns [[:user-id "user-id" :string]
-                   [:pulls-count "pulls-count" :int64]
-                   [:year-month "year-month" :string]]
+   :arrow-columns {:version 1
+                   :fields  [{:key :user-id :name "user-id" :type :string}
+                             {:key :pulls-count :name "pulls-count" :type :int64}
+                             {:key :year-month :name "year-month" :type :string}]}
    :return        [:state :report]
    :actions
    [{:name      :report
@@ -149,8 +152,9 @@
   {:name          :merge-ratio-by-member
    :inputs        [:pull-requests]
    :keep-state    true
-   :arrow-columns [[:user-id "user-id" :string]
-                   [:merge-ratio "merge-ratio" :int64]]
+   :arrow-columns {:version 1
+                   :fields  [{:key :user-id :name "user-id" :type :string}
+                             {:key :merge-ratio :name "merge-ratio" :type :int64}]}
    :return        [:state :report]
    :actions
    [{:name      :report
@@ -179,8 +183,9 @@
   {:name          :average-time-to-merge
    :inputs        [:pull-requests]
    :keep-state    true
-   :arrow-columns [[:user-id "user-id" :string]
-                   [:average-ttm "average-ttm" :int64]]
+   :arrow-columns {:version 1
+                   :fields  [{:key :user-id :name "user-id" :type :string}
+                             {:key :average-ttm :name "average-ttm" :type :int64}]}
    :return        [:state :report]
    :actions
    [{:name      :report

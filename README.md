@@ -14,6 +14,7 @@ making it easier to manage complex data workflows.
 - [Pipeline specification](#pipeline-specification)
 - [Tasks](#tasks)
 - [Actions](#actions)
+- [Batch streaming](docs/batch-streaming.md)
 - [Using Collet with Docker](#using-collet-with-docker)
 - [Collet as a library](#collet-as-a-library)
 - [Modules and development](#modules-and-development)
@@ -171,12 +172,24 @@ the complete dataset into the JVM heap. Readers expose bounded Arrow batches as
 [TMD datasets](https://github.com/techascent/tech.ml.dataset?tab=readme-ov-file)
 when data is required for processing.
 
-Nested values can be offloaded through Arrow when task-result metadata supplies
-an explicit :arrow-columns schema. Supported shapes include fixed Structs,
+Paginated HTTP results, batch joins and staged Parquet reads can be
+traversed again within the task. Each traversal has its own reader. In
+standalone Clojure, use [a scoped cursor](docs/batch-streaming.md#traversal) for
+partial reads and close the source when you finish with its files.
+
+Task handoff and direct Parquet writes use the schema from the same
+traversal that supplies the data. A typed empty result keeps its columns
+and yields no rows. Set `:arrow-columns` on a task to specify its output
+fields and types. Collet still uses the input schema to decode the rows.
+An iterator returning the exact current mapper row also keeps known
+columns, including nested groups, while a writer infers any fields added
+by a slicer map. A return expression that selects a different value
+needs its own schema if the value is ambiguous.
+
+Supported nested and extended types include fixed Structs,
 dynamic UTF-8 Maps, Lists including List<Struct>, fixed Float32 embeddings,
-and exact decimals. Arrow remains the schema authority; ambiguous values such
-as an ordinary Clojure map require that metadata rather than guessing whether
-they are a Struct or Map.
+and exact decimals. For an ordinary Clojure map, provide the schema to
+choose between a Struct and a Map.
 
 Scalar Artifact reads materialize one complete strict EDN value. Nested dataset
 values are exposed as TMD object columns one Arrow record batch at a time, so
@@ -605,8 +618,8 @@ the CLI GitHub release and pushing the Docker image are later, explicit operatio
 from their respective package tags.
 
 ```shell
-bb dev:llm-sdk
 clojure -M:dev:nrepl
+bb dev:llm-sdk
 bb kmono query
 bb fmt:check
 bb test:unit
@@ -620,8 +633,9 @@ bb release:plan
 bb release
 ```
 
-The generic LLM action currently uses a tested local SDK patch. `bb dev:llm-sdk`
-prepares it without publishing; a fixed upstream Maven release remains a
+The `:dev` alias loads the patched LLM SDK from a pinned GitHub commit.
+`bb dev:llm-sdk` prepares the local Maven snapshot for package tests and builds.
+A published SDK artifact remains a
 [shipping prerequisite](./docs/llm-and-sparql.md#sdk-development-dependency).
 
 See [development](./docs/development.md), the agent

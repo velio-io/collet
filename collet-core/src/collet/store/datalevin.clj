@@ -284,7 +284,7 @@
 
 
 (defn- transact-entity! [conn ref pattern attributes tx]
-  (let [pattern         (conj pattern :db/id)
+  (let [pattern (conj pattern :db/id)
         [before report] (transact-checked! conn
                                            #(d/pull % pattern ref)
                                            (constantly tx))]
@@ -307,28 +307,28 @@
 (defn- completion-transaction
   [task-id completion]
   (let [{:keys [artifact output]} completion
-        artifact-temp             -1
-        output-temp               (when output artifact-temp)
-        run-id                    (:artifact/run-id artifact)
-        artifact-entity           (when artifact
-                                    (without-nils
-                                     (merge {:db/id         artifact-temp
-                                             :artifact/run  [:run/id run-id]
-                                             :artifact/task [:task/id task-id]}
-                                            (select-keys artifact artifact-attributes)
-                                            (when-let [schema (:artifact/schema artifact)]
-                                              {:artifact/schema (to-idoc schema)}))))
-        task-entity               (without-nils
-                                   (merge {:db/id [:task/id task-id]}
-                                          (select-keys completion
-                                                       [:task/status
-                                                        :task/outcome
-                                                        :task/retry-count
-                                                        :task/output-records
-                                                        :task/output-bytes
-                                                        :task/finished-at
-                                                        :task/error])
-                                          (when output-temp {:task/output output-temp})))]
+        artifact-temp   -1
+        output-temp     (when output artifact-temp)
+        run-id          (:artifact/run-id artifact)
+        artifact-entity (when artifact
+                          (without-nils
+                           (merge {:db/id         artifact-temp
+                                   :artifact/run  [:run/id run-id]
+                                   :artifact/task [:task/id task-id]}
+                                  (select-keys artifact artifact-attributes)
+                                  (when-let [schema (:artifact/schema artifact)]
+                                    {:artifact/schema (to-idoc schema)}))))
+        task-entity     (without-nils
+                         (merge {:db/id [:task/id task-id]}
+                                (select-keys completion
+                                             [:task/status
+                                              :task/outcome
+                                              :task/retry-count
+                                              :task/output-records
+                                              :task/output-bytes
+                                              :task/finished-at
+                                              :task/error])
+                                (when output-temp {:task/output output-temp})))]
     (when (and output (nil? artifact))
       (throw (ex-info "Task completion output must have an artifact."
                       {:completion completion})))
@@ -455,14 +455,14 @@
 
 (defn- entity-page [conn page where pattern timestamp legacy-sort]
   (let [{:keys [limit before]} (page-options page)
-        cursor?                (map? page)
-        fields                 (if cursor? '[?e] legacy-sort)
-        query                  {:find     (conj fields (list 'pull '?e pattern))
-                                :in       '[$ ?before ?size ?timestamp ?oldest]
-                                :where    (cond-> (conj where '[(< ?e ?before)])
-                                            (not cursor?) (conj '[(get-else $ ?e ?timestamp ?oldest) ?time]))
-                                :order-by [(vec (interleave fields (repeat :desc)))]
-                                :limit    '[?size]}]
+        cursor? (map? page)
+        fields  (if cursor? '[?e] legacy-sort)
+        query   {:find     (conj fields (list 'pull '?e pattern))
+                 :in       '[$ ?before ?size ?timestamp ?oldest]
+                 :where    (cond-> (conj where '[(< ?e ?before)])
+                             (not cursor?) (conj '[(get-else $ ?e ?timestamp ?oldest) ?time]))
+                 :order-by [(vec (interleave fields (repeat :desc)))]
+                 :limit    '[?size]}]
     (if (zero? limit)
       []
       (mapv (fn [row] (cond-> (peek row) cursor? (assoc :cursor (str (first row)))))
@@ -483,7 +483,7 @@
                         [?p :pipeline/name ?name]
                         [?p :pipeline/plan]
                         [?p :pipeline/version ?v]
-                        (or [(nil? ?wanted)] [(= ?wanted ?v)])]
+                        (or-join [?wanted ?v] [(nil? ?wanted)] [(= ?wanted ?v)])]
                       db
                       pipeline-deletion-pattern
                       name
@@ -547,21 +547,6 @@
 
 
 (defrecord DatalevinStore [dir conn]
-  store/PipelineDeletion
-  (delete-pipeline! [_ name options]
-    (let [report  (d/transact! conn [[:db.fn/call retract-pipeline name options]])
-          deleted (reduce (fn [result {:keys [a v added]}]
-                            (if added
-                              result
-                              (case a
-                                ;; The tombstone keeps :pipeline/version. The retracted plan also has it.
-                                :pipeline/plan (update result :versions conj (:version v))
-                                :run/id (update result :run-ids conj v)
-                                result)))
-                          {:deleted true :name name :versions [] :run-ids []}
-                          (:tx-data report))]
-      (update deleted :versions #(vec (sort %)))))
-
   store/DraftStore
   (create-draft! [_ draft]
     (let [now    (System/currentTimeMillis)
@@ -633,12 +618,7 @@
     (d/transact! conn [[:db.fn/call retract-draft id expected]])
     {:deleted true})
 
-
-  store/Store
-  (close! [_]
-    (d/close conn)
-    nil)
-
+  store/PipelineStore
   (save-pipeline! [_ {:keys [dev?]} pipeline]
     (let [pipeline (cond-> pipeline (nil? (:version pipeline)) (dissoc :version))
           dev-opts (when dev? (d/opts conn))]
@@ -655,21 +635,10 @@
   (load-pipeline [_ name version]
     (from-idoc (pipeline-document (d/db conn) name version)))
 
-  (list-pipelines [_ page]
-    (entity-page conn
-                 page
-                 '[[?e :pipeline/name] [?e :pipeline/plan] [?e :pipeline/version ?version]]
-                 [:pipeline/name :pipeline/version :pipeline/created-at]
-                 :pipeline/created-at
-                 '[?time ?version ?e]))
-
-  (list-runs [_ page]
-    (entity-page conn
-                 page
-                 '[[?e :run/id]]
-                 run-pull-pattern
-                 :run/created-at
-                 '[?time ?e]))
+  store/RunStore
+  (close! [_]
+    (d/close conn)
+    nil)
 
   (create-run! [_ run task-runs]
     (let [run-id           (:run/id run)
@@ -700,13 +669,13 @@
                                        :task/created-at (:task/created-at task)}
                                 (seq (:task/inputs task))
                                 (assoc :task/inputs
-                                  (mapv task-id->temp-id (:task/inputs task)))))
-                            task-runs)]
-      (let [report (d/transact! conn
-                     (into [[:db.fn/call check-new-run! run-id pipeline-key] run-entity]
-                           task-entities))
-            stored (asserted-attributes report (get-in report [:tempids -1]))]
-        (assoc stored :run/pipeline pipeline))))
+                                       (mapv task-id->temp-id (:task/inputs task)))))
+                            task-runs)
+          report           (d/transact! conn
+                             (into [[:db.fn/call check-new-run! run-id pipeline-key] run-entity]
+                                   task-entities))
+          stored           (asserted-attributes report (get-in report [:tempids -1]))]
+      (assoc stored :run/pipeline pipeline)))
 
   (get-run [_ run-id]
     (pull-run conn run-id))
@@ -737,9 +706,9 @@
       (when (seq unsupported)
         (throw (ex-info "Run finalization accepts only non-reference run fields."
                         {:run-id run-id :unsupported-fields unsupported}))))
-    (let [run-ref [:run/id run-id]
-          retained (set retained-task-ids)
-          run-tx (when (seq run-changes) (entity-changes run-ref run-changes))
+    (let [run-ref       [:run/id run-id]
+          retained      (set retained-task-ids)
+          run-tx        (when (seq run-changes) (entity-changes run-ref run-changes))
           read-snapshot (fn [db]
                           [(d/pull db run-snapshot-pattern run-ref)
                            (releasable-artifacts db run-id retained)])
@@ -754,16 +723,47 @@
       {:run                (entity-from-report before :run/id run-attributes report)
        :released-artifacts (mapv artifact-entity->map released)}))
 
+  (get-artifact [_ artifact-id]
+    (artifact-entity->map (d/pull (d/db conn) artifact-pull-pattern [:artifact/id artifact-id])))
+
+  store/CatalogStore
+  (list-pipelines [_ page]
+    (entity-page conn
+                 page
+                 '[[?e :pipeline/name] [?e :pipeline/plan] [?e :pipeline/version ?version]]
+                 [:pipeline/name :pipeline/version :pipeline/created-at]
+                 :pipeline/created-at
+                 '[?time ?version ?e]))
+
+  (list-runs [_ page]
+    (entity-page conn
+                 page
+                 '[[?e :run/id]]
+                 run-pull-pattern
+                 :run/created-at
+                 '[?time ?e]))
+
   (get-task-output [_ task-id]
     (let [output (:task/output (d/pull (d/db conn) '[{:task/output [:artifact/id :artifact/kind]}] [:task/id task-id]))]
       (when-let [ref (output-entity->ref output)]
         {:output/kind (:artifact/kind output) :output/ref ref})))
 
-  (get-artifact [_ artifact-id]
-    (artifact-entity->map (d/pull (d/db conn) artifact-pull-pattern [:artifact/id artifact-id])))
-
   (get-lineage [_ task-id direction]
-    (task-lineage conn task-id direction)))
+    (task-lineage conn task-id direction))
+
+  (delete-pipeline! [_ name options]
+    (let [report  (d/transact! conn [[:db.fn/call retract-pipeline name options]])
+          deleted (reduce (fn [result {:keys [a v added]}]
+                            (if added
+                              result
+                              (case a
+                                ;; The tombstone keeps :pipeline/version. The retracted plan also has it.
+                                :pipeline/plan (update result :versions conj (:version v))
+                                :run/id (update result :run-ids conj v)
+                                result)))
+                          {:deleted true :name name :versions [] :run-ids []}
+                          (:tx-data report))]
+      (update deleted :versions #(vec (sort %))))))
 
 
 (defn store

@@ -3,7 +3,6 @@
             [clojure.java.io :as io]
             [clojure.string :as str]
             [collet.stream :as stream]
-            [collet.utils :as utils]
             [tech.v3.dataset :as ds])
   (:import [java.io ByteArrayInputStream]
            [java.net URI]
@@ -79,7 +78,7 @@
     (fail! "fixture-file-path" action "Use a single filename without directory components."))
   (when-not (case format
               :text (string? input)
-              :csv (or (ds/dataset? input) (utils/ds-seq? input) (sequential? input))
+              :csv (or (ds/dataset? input) (stream/batch-source? input) (sequential? input))
               false)
     (fail! "fixture-file-format"
            action
@@ -101,14 +100,10 @@
       receipt)))
 
 
-(defn rows-match? [value expected]
-  (let [rows (cond
-               (ds/dataset? value) (ds/rows value)
-               (utils/ds-seq? value) (stream/rows value)
-               (sequential? value) value)]
-    (and (or (some? rows) (nil? value))
-         (= (frequencies expected)
-            (frequencies (take (inc (count expected)) rows))))))
+(defn rows-match? [rows expected]
+  (and (or (sequential? rows) (nil? rows))
+       (= (frequencies expected)
+          (frequencies (take (inc (count expected)) rows)))))
 
 
 (defn csv-match? [^Path directory file {:keys [header rows]}]

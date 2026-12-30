@@ -1,7 +1,6 @@
 (ns collet.authoring-test
   (:require [charred.api :as json]
             [clojure.test :refer [deftest is testing]]
-            [collet.actions.http :as http-action]
             [collet.core :as collet]
             [collet.store :as store]
             [collet.workbench :as wb]
@@ -12,6 +11,7 @@
             [collet.workbench.fixtures :as fixtures]
             [collet.workbench.http :as http]
             [collet.workbench.knowledge :as k]
+            [hato.client :as hato]
             [malli.core :as m])
   (:import [java.net URI]
            [java.net.http HttpClient HttpRequest HttpRequest$BodyPublishers HttpResponse$BodyHandlers]))
@@ -481,7 +481,7 @@
                                                     :selectors {url [:config :url]}
                                                     :params    {:url url}}]}]}
                         id    (:id (a/create! app {:edn (pr-str spec) :configEdn "{:enabled false}"}))]
-                    (with-redefs [http-action/http-request (fn [request] (swap! calls conj (:url request)) {:status 200 :body "ok"})]
+                    (with-redefs [hato/request (fn [request] (swap! calls conj (:url request)) {:status 200 :body "ok"})]
                       (is (= "completed" (:status (run-authoring! app id 0 0 "task" "fetch" nil))))
                       (is (= "completed" (:status (run-saved! app id "fetch"))))
                       (is (empty? @calls))

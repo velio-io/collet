@@ -31,8 +31,8 @@ aggregate `io.velio/collet-actions` remains available for legacy consumers.
 Generic LLM operations belong to `io.velio/collet-action-llm`; SPARQL formatting,
 query and update belong to `io.velio/collet-action-sparql`. Their catalogue entries
 include the corresponding schemas and dependency recipes. The LLM implementation
-currently has an [unpublished SDK dependency](./llm-and-sparql.md#sdk-development-dependency);
-source development requires `bb dev:llm-sdk`, and distributable releases remain gated.
+uses a [patched SDK](./llm-and-sparql.md#sdk-development-dependency). The root
+`:dev` alias pins it by Git commit. Maven releases require the published SDK artifact.
 
 `:coordinates` supplies Maven libraries, `:requires` loads namespaces, and
 `:imports` exposes Java classes. Namespace/class declarations do not install a

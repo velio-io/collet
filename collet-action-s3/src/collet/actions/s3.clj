@@ -9,6 +9,7 @@
    [cognitect.aws.http.java :as aws-java]
    [collet.action :as action]
    [collet.actions.file :as actions.file]
+   [collet.stream :as stream]
    [collet.utils :as utils]
    [diehard.core :as dh])
   (:import
@@ -226,7 +227,7 @@
     (try
       (actions.file/write-into-file (-> options (dissoc :folder) (assoc :file-name (str staging))))
       (let [size     (Files/size staging)
-            batches? (-> options :input meta :ds-seq)
+            batches? (stream/batch-source? (:input options))
             client   (make-client :s3 aws-creds)]
         (try
           (let [response (dh/with-retry

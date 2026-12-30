@@ -3,8 +3,11 @@
             [clojure.java.io :as io]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
+            [collet.actions.http :as http-action]
             [collet.mcp-contract-test :refer [connection]]
+            [collet.test-http-server :as fixture-http]
             [collet.workbench-test :refer [delete-tree! eventually temp-dir]]
+            [collet.workbench.fixture-io :as fixture-io]
             [collet.workbench.http :as http])
   (:import [java.nio.file Files LinkOption Path]))
 
@@ -24,6 +27,28 @@
 (defn- route [url query & responses]
   {:request   {:method :get :url url :query-params query}
    :responses (vec responses)})
+
+
+(deftest http-fixture-status-handling-matches-live-requests
+  (fixture-http/with-server
+   (fn []
+     (let [outcome  (fn [invoke]
+                      (try (select-keys (invoke) [:status :body])
+                           (catch Exception e (select-keys (ex-data e) [:status :code]))))
+           rejected {:status 503 :code "http-status"}]
+       (doseq [[path options reply expected]
+               [["/status/503" {:as :json} {:status 503 :json {:error {:message "unavailable"}}} rejected]
+                ["/status/503-text" {:as :text} {:status 503 :body "unavailable"} rejected]
+                ["/status/503-text" {:as :text :retry {}} {:status 503 :body "unavailable"} rejected]
+                ["/status/503-text" {:as :text :unexceptional-status #{503}}
+                 {:status 503 :body "unavailable"} {:status 503 :body "unavailable"}]
+                ["/status/503-text" {:as :json :unexceptional-status #{503}}
+                 {:status 503 :body "unavailable"} {:code "invalid-json"}]]]
+         (let [url    (fixture-http/url path)
+               params (assoc options :url url)
+               routes (fixture-io/routes {:fetch [(route url {} reply)]})]
+           (is (= expected (outcome #(http-action/request params))))
+           (is (= expected (outcome #(fixture-io/request! routes (atom {}) :fetch params))))))))))
 
 
 (defn- page [rows & [next-url]]
@@ -184,7 +209,7 @@
      source
      "{:name :fixture-edges :tasks
                  [{:name :rows :state-format :flatten :iterator {:next false}
-                   :arrow-columns [[:id \"id\" :int64]]
+                   :arrow-columns {:version 1 :fields [{:key :id :name \"id\" :type :int64}]}
                    :actions [{:name :pages :type :clj/identity :params [nil] :return [:body]}]}
                   {:name :write :actions [{:name :save :type :collet.actions.file/sink
                                            :params {:input \"synthetic\" :format :text :file-name \"../outside.csv\"}}]}]}"]

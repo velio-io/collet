@@ -3,8 +3,22 @@
   (:require [collet.action :as action]
             [collet.core :as collet]
             [collet.runtime :as runtime]
+            [collet.stream :as stream]
             [collet.utils :as utils]
             [com.brunobonacci.mulog :as ml]))
+
+
+(defn with-task-value
+  "Consume a completed task's value. Only a fresh read of a retained output
+  belongs to this callback. The runtime owns in-memory results."
+  [ctx {:task/keys [run name output]} consume]
+  (if output
+    (stream/call-with-close (collet/read-output ctx output) consume)
+    (consume (some-> (get @(:runs ctx) run)
+                     :results
+                     deref
+                     (get name)
+                     :output/value))))
 
 
 (defn- sampled-step [eval-context action sample!]

@@ -4,9 +4,11 @@
    [collet.actions.enrich :as sut]
    [collet.core :as collet]
    [collet.store.datalevin :as datalevin]
+   [collet.stream :as stream]
    [collet.test-fixtures :as tf]
    [collet.test-http-server :as http]
-   [collet.utils :as utils]))
+   [collet.utils :as utils]
+   [tech.v3.dataset :as ds]))
 
 
 (use-fixtures :once
@@ -217,6 +219,28 @@
       (is (= 3 (count result)))
       (is (= [{:id 1 :name "one"} {:id 2 :name "two"} {:id 3 :name "three"}]
              (last result))))))
+
+
+(deftest enrich-reads-each-item-once
+  (doseq [rows [[] [{:id 1} {:id 2}]]]
+    (let [events            (atom [])
+          calls             (atom [])
+          source            (stream/view (tf/tracked-reader events [nil (ds/->dataset []) (ds/->dataset rows)]) {})
+          spec              {:name     :test-enrich
+                             :actions  [{:name      :details
+                                         :type      :enrich
+                                         :action    :custom
+                                         :target    [:inputs :data]
+                                         :selectors {'id [:$enrich/item :id]}
+                                         :params    ['id]
+                                         :fn        (fn [id] (swap! calls conj id) {:double (* id 2)})}]
+                             :iterator {:next [:true? [:$enrich/has-next-item]]}}
+          {:keys [task-fn]} (collet/compile-task (utils/eval-ctx) spec)
+          result            (vec (task-fn {:inputs {:data source} :config {} :state {}}))]
+      (is (= (mapv :id rows) @calls))
+      (is (= (count rows) (count result)))
+      (is (= (mapv #(assoc % :double (* 2 (:id %))) rows) (vec (last result))))
+      (is (= [:open :read :read :read :close] @events)))))
 
 
 (deftest enrich-data-pipeline-test

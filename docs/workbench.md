@@ -85,6 +85,18 @@ prefix unchanged. Changed suffixes and downstream contexts are invalidated. Norm
 pipeline runs never reuse scratch results. Results and execution records identify
 their producing source/configuration revisions.
 
+Action and input previews leave live sequences deferred. Inspect a retained
+task output to see its rows. Workbench samples up to 100 rows, shows up to
+30 columns and uses the declared fields even when a typed result is empty.
+A sample can stop earlier for wide or nested data. If a sequence reaches
+the limit without an exact total, the preview reports truncation without
+fetching another batch. Fixture row checks share this traversal and may
+read one extra row to detect a mismatch. Closing a preview releases its
+reader, including when a fixture check throws. A standalone managed row
+sequence is single-use. A scratch batch source remains available until the
+session discards it. See [input discovery](arrow.md#inference-and-ambiguity)
+for how previews handle leading nils.
+
 Adding the first dependant or removing the last can change a task's output handoff.
 When its retention requirement changes, that task and affected downstream results
 become stale. Run the producer explicitly before using its output again. Adding

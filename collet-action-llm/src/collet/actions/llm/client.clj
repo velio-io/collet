@@ -1,50 +1,32 @@
 (ns collet.actions.llm.client
   "Collet's synchronous, provider-neutral LLM boundary."
-  (:require [charred.api :as json]
-            [clojure.java.io :as io]
-            [clojure.set :as set]
-            [clojure.string :as str]
-            [llm.sdk :as sdk]
-            [llm.sdk.provider.auth :as auth]
-            [malli.core :as m]
-            [malli.json-schema :as json-schema])
-  (:import [com.networknt.schema InputFormat Schema SchemaRegistry SpecificationVersion]
-           [java.io ByteArrayOutputStream InputStream]
-           [java.net URI]
-           [java.util Base64]
-           [org.apache.tika Tika]))
+  (:require
+   [charred.api :as json]
+   [clojure.java.io :as io]
+   [clojure.set :as set]
+   [clojure.string :as str]
+   [llm.sdk :as sdk]
+   [llm.sdk.provider.auth :as auth]
+   [malli.core :as m]
+   [malli.json-schema :as json-schema])
+  (:import
+   [com.networknt.schema InputFormat Schema SchemaRegistry SpecificationVersion]
+   [java.io ByteArrayOutputStream]
+   [java.net URI]
+   [java.util Base64]
+   [java.util.concurrent CancellationException]
+   [org.apache.tika Tika]))
 
 
 (def ^:private operations
-  {:chat           {:call       sdk/complete
-                    :prefix     "request"
-                    :capability :chat
-                    :keys       #{:messages :tools :tool-choice :temperature :top-p :max-tokens :stop :response-format :reasoning :cache :metadata}}
-   :decide         {:call       sdk/decide
-                    :prefix     "decision"
-                    :capability :decision
-                    :keys       #{:input :questions :images}}
-   :embed          {:call       sdk/embed
-                    :prefix     "embed"
-                    :capability :embedding
-                    :keys       #{:input :dimensions :encoding-format :user}}
-   :moderate       {:call sdk/moderate :prefix "moderation" :capability :moderation :keys #{:input}}
-   :rerank         {:call       sdk/rerank
-                    :prefix     "rerank"
-                    :capability :rerank
-                    :keys       #{:input :documents :top-n :return-documents}}
-   :generate-image {:call       sdk/generate-image
-                    :prefix     "image"
-                    :capability :image-generation
-                    :keys       #{:input :n :size :quality :style :response-format :user}}
-   :transcribe     {:call       sdk/transcribe
-                    :prefix     "transcribe"
-                    :capability :transcription
-                    :keys       #{:file :filename :language :prompt :temperature :response-format :timestamp-granularities}}
-   :speak          {:call       sdk/speak
-                    :prefix     "speak"
-                    :capability :tts
-                    :keys       #{:input :voice :format :speed :instructions}}})
+  {:chat           {:call sdk/complete :capability :chat :request-ns "request" :response-ns "response"}
+   :decide         {:call sdk/decide :capability :decision :request-ns "decision" :response-ns "decision"}
+   :embed          {:call sdk/embed :capability :embedding :request-ns "embed" :response-ns "embed"}
+   :moderate       {:call sdk/moderate :capability :moderation :request-ns "moderation" :response-ns "moderation"}
+   :rerank         {:call sdk/rerank :capability :rerank :request-ns "rerank" :response-ns "rerank"}
+   :generate-image {:call sdk/generate-image :capability :image-generation :request-ns "image" :response-ns "image"}
+   :transcribe     {:call sdk/transcribe :capability :transcription :request-ns "transcribe" :response-ns "response"}
+   :speak          {:call sdk/speak :capability :tts :request-ns "speak" :response-ns "audio"}})
 
 
 (defn- fail! [code message]
@@ -167,19 +149,29 @@
        [:instructions {:optional true} :string]]]]])
 
 
+(def ^:private allowed-option-keys
+  ;; The two Malli maps are open. Check their combined keys at the action boundary.
+  (let [[_ [_ & common-fields] [_ _ & branches]] request-params-spec
+        common-keys (into #{} (map first) common-fields)]
+    (into {}
+          (map (fn [[operation [_ & fields]]]
+                 [operation (into common-keys (map first) fields)]))
+          branches)))
+
+
 (def ^:private valid-request? (delay (m/validator request-params-spec)))
 
 
-(defn- qualify [prefix value]
-  (into {} (map (fn [[k v]] [(keyword prefix (name k)) v])) value))
+(defn- sdk-keys [prefix fields]
+  (update-keys fields #(keyword prefix (name %))))
 
 
-(defn- unqualify [value]
-  (into {} (map (fn [[k v]] [(keyword (name k)) v])) value))
+(defn- plain-keys [entries]
+  (into {} (map (fn [[k v]] [(keyword (name k)) v])) entries))
 
 
-(defn- json-key [k]
-  (if (keyword? k) (subs (str k) 1) k))
+(defn- json-id [id]
+  (if (keyword? id) (subs (str id) 1) id))
 
 
 (defn- bounded-bytes [source limit]
@@ -196,211 +188,210 @@
                 (recur (+ total n)))))))))
 
 
-(defn- image-part [{:keys [file url base64 mime-type detail]} limit inline?]
+(defn- inline-image [{:keys [file url base64 mime-type]} limit]
+  (let [^bytes bytes (cond
+                       file (bounded-bytes file limit)
+                       base64 (do (when-not (and (string? base64) (<= (count base64) (* 4 (inc (quot limit 3)))))
+                                    (fail! :llm/invalid-image "Invalid or oversized base64 image."))
+                                  (.decode (Base64/getDecoder) ^String base64))
+                       url (let [connection (.openConnection (.toURL (URI. url)))]
+                             (.setConnectTimeout connection 10000)
+                             (.setReadTimeout connection 30000)
+                             (bounded-bytes (.getInputStream connection) limit)))
+        mime         (or mime-type (.detect (Tika.) bytes))]
+    (when (or (zero? (alength bytes))
+              (> (alength bytes) limit)
+              (not (#{"image/png" "image/jpeg" "image/webp" "image/gif"} mime)))
+      (fail! :llm/invalid-image "Expected nonempty PNG, JPEG, WebP or GIF image data."))
+    {:image/data (.encodeToString (Base64/getEncoder) bytes) :image/mime-type mime}))
+
+
+(defn- image-part [{:keys [file url base64 detail] :as image} limit inline?]
   (when-not (= 1 (count (remove nil? [file url base64])))
     (fail! :llm/invalid-image "An image needs exactly one of :file, :url or :base64."))
-  (when url
-    (when-not (and (string? url) (#{"https" "http"} (.getScheme (URI. url))))
-      (fail! :llm/invalid-image "Image URLs must use HTTP or HTTPS.")))
-  (if (and url (not inline?))
-    (cond-> {:part/type :image :image/url url} detail (assoc :image/detail detail))
-    (let [bytes (cond
-                  file (bounded-bytes file limit)
-                  base64 (do (when-not (and (string? base64) (<= (count base64) (* 4 (inc (quot limit 3)))))
-                               (fail! :llm/invalid-image "Invalid or oversized base64 image."))
-                             (.decode (Base64/getDecoder) ^String base64))
-                  url (let [connection (.openConnection (.toURL (URI. url)))]
-                        (.setConnectTimeout connection 10000)
-                        (.setReadTimeout connection 30000)
-                        (bounded-bytes (.getInputStream connection) limit)))
-          mime  (or mime-type (.detect (Tika.) ^bytes bytes))]
-      (when (or (zero? (alength bytes))
-                (> (alength bytes) limit)
-                (not (#{"image/png" "image/jpeg" "image/webp" "image/gif"} mime)))
-        (fail! :llm/invalid-image "Expected nonempty PNG, JPEG, WebP or GIF image data."))
-      (cond-> {:part/type       :image
-               :image/data      (.encodeToString (Base64/getEncoder) bytes)
-               :image/mime-type mime}
-        detail (assoc :image/detail detail)))))
+  (when (and url (not (and (string? url) (#{"https" "http"} (.getScheme (URI. url))))))
+    (fail! :llm/invalid-image "Image URLs must use HTTP or HTTPS."))
+  (let [part (if (and url (not inline?)) {:image/url url} (inline-image image limit))]
+    (cond-> (assoc part :part/type :image)
+      detail (assoc :image/detail detail))))
 
 
-(defn- message [{:keys [content tool-calls] :as msg} limit]
-  (cond-> (qualify "message" (dissoc msg :content :tool-calls))
+(defn- message-part [part limit]
+  (case (:type part)
+    :text {:part/type :text :text (:text part)}
+    :image (image-part part limit false)
+    (fail! :llm/unsupported-content "Message parts must be text or images.")))
+
+
+(defn- sdk-message [{:keys [content tool-calls] :as msg} limit]
+  (cond-> (sdk-keys "message" (dissoc msg :content :tool-calls))
     (contains? msg :content)
-    (assoc :message/content
-      (if (string? content)
-        content
-        (mapv (fn [part]
-                (case (:type part)
-                  :text {:part/type :text :text (:text part)}
-                  :image (image-part part limit false)
-                  (fail! :llm/unsupported-content "Message parts must be text or images.")))
-              content)))
+    (assoc :message/content (if (vector? content) (mapv #(message-part % limit) content) content))
     tool-calls (assoc :message/tool-calls
-                 (mapv #(assoc (qualify "tool-call" %) :part/type :tool-call) tool-calls))))
+                      (mapv #(assoc (sdk-keys "tool-call" %) :part/type :tool-call) tool-calls))))
 
 
-(defn- structure [{:keys [type schema name] :or {name "result"}}]
-  (let [json-schema (case type
-                      :malli (json-schema/transform schema)
-                      :json-schema schema
-                      (fail! :llm/invalid-schema "Structured output requires :type :malli or :json-schema."))]
-    ;; Local validation must not fetch schemas or resolve remote references.
-    (when (some (fn [node]
-                  (and (map? node)
-                       (some (fn [k]
-                               (when-let [ref (get node k)]
-                                 (not (and (string? ref) (str/starts-with? ref "#")))))
-                             [:$ref "$ref" :$dynamicRef "$dynamicRef" :$recursiveRef "$recursiveRef"])))
-                (tree-seq coll? seq json-schema))
-      (fail! :llm/invalid-schema "Only local JSON Schema references are supported."))
-    (let [registry          (SchemaRegistry/withDefaultDialect SpecificationVersion/DRAFT_2020_12)
-          ^Schema validator (.getSchema registry ^String (json/write-json-str json-schema) InputFormat/JSON)]
-      {:format   {:type :json_schema :name name :strict true :json-schema json-schema}
-       :validate (fn [^String text]
-                   (when (or (str/blank? text) (seq (.validate validator text InputFormat/JSON)))
-                     (fail! :llm/invalid-structured-output "The model's output does not satisfy the requested schema."))
-                   (let [value (json/read-json text :key-fn keyword)]
-                     (when (and (= :malli type) (not (m/validate schema value)))
-                       (fail! :llm/invalid-structured-output "The model's output does not satisfy the requested schema."))
-                     value))})))
+(defn- structured-output [{:keys [type schema name] :or {name "result"}}]
+  (let [malli?      (= :malli type)
+        json-schema (if malli? (json-schema/transform schema) schema)]
+    (doseq [node (tree-seq coll? seq json-schema)
+            :when (map? node)
+            [k ref] node
+            :when (and ref (#{:$ref "$ref" :$dynamicRef "$dynamicRef" :$recursiveRef "$recursiveRef"} k))]
+      (when-not (and (string? ref) (str/starts-with? ref "#"))
+        (fail! :llm/invalid-schema "Only local JSON Schema references are supported.")))
+    (let [registry (SchemaRegistry/withDefaultDialect SpecificationVersion/DRAFT_2020_12)]
+      {:format       {:type :json_schema :name name :strict true :json-schema json-schema}
+       :validator    (.getSchema registry ^String (json/write-json-str json-schema) InputFormat/JSON)
+       :malli-schema (when malli? schema)})))
 
 
-(defn- request-data [{:keys [operation model provider-options input questions images messages response-format]
-                      :as   options}
-                     prefix limit]
-  (let [base (qualify prefix
-                      (select-keys options
-                                   (disj (get-in operations [operation :keys])
-                                         :input
-                                         :questions :images
-                                         :messages :response-format)))
-        base (cond-> (assoc base (keyword prefix "model") model)
-               provider-options (assoc (keyword prefix "provider-options") provider-options))]
-    (case operation
-      :chat (let [structured (when response-format (structure response-format))]
-              {:request    (cond-> (assoc base :request/messages (mapv #(message % limit) messages))
-                             structured (assoc :request/response-format (:format structured)))
-               :structured structured})
-      :decide
-      (let [assets    (into {}
-                            (map (fn [[id image]]
-                                   (let [part   (image-part image limit true)
-                                         format (case (:image/mime-type part)
-                                                  "image/png" "png"
-                                                  "image/jpeg" "jpg"
-                                                  (fail! :llm/unsupported-image "Jev decisions accept PNG or JPEG images."))]
-                                     [(json-key id) {:type "image" :format format :data_base64 (:image/data part)}])))
-                            images)
-            questions (into {}
-                            (map (fn [[id q]]
-                                   [(json-key id)
-                                    (cond-> (update q :type keyword)
-                                      (map? (:criteria q)) (update :criteria #(into {} (map (fn [[k v]] [(json-key k) v])) %)))]))
-                            questions)]
-        (when (and (seq assets) (get-in provider-options [:extra_body :assets]))
-          (fail! :llm/invalid-input "Supply images through :images, without overriding provider assets."))
-        {:request (cond-> (assoc base
-                            :decision/state input
-                            :decision/questions questions)
-                    (seq assets) (assoc-in [:decision/provider-options :extra_body :assets] assets))})
-      :embed {:request (assoc base :embed/inputs (if (string? input) [input] input))}
-      :moderate {:request (assoc base :moderation/inputs (if (string? input) [input] input))}
-      :rerank {:request (assoc base :rerank/query input)}
-      :generate-image {:request (cond-> (assoc base :image/prompt input)
-                                  response-format (assoc :image/response-format response-format))}
-      :transcribe {:request (cond-> base response-format (assoc :transcribe/response-format response-format))}
-      :speak {:request (assoc base :speak/input input)})))
+(defn- read-structured-output [{:keys [^Schema validator malli-schema]} ^String text]
+  (let [[value :as validated]
+        (try
+          (when (and (not (str/blank? text)) (empty? (.validate validator text InputFormat/JSON)))
+            (let [value (json/read-json text :key-fn keyword)]
+              (when (or (nil? malli-schema) (m/validate malli-schema value))
+                ;; JSON null and false can both satisfy the schema.
+                [value])))
+          (catch Exception _ nil))]
+    (when-not validated
+      (fail! :llm/invalid-structured-output "The model's output does not satisfy the requested schema."))
+    value))
 
 
-(defn- chat-data [response structured]
-  (let [parts  (:response/parts response)
-        finish (:response/finish-reason response)
-        text   (apply str (keep #(when (= :text (:part/type %)) (:text %)) parts))]
-    (when (or (= :content-filter finish)
-              (get-in response [:response/provider-data :refusal])
+(defn- decision-questions [questions]
+  (into {}
+        (map (fn [[id {:keys [criteria] :as question}]]
+               [(json-id id)
+                (cond-> (update question :type keyword)
+                  (map? criteria) (update :criteria update-keys json-id))]))
+        questions))
+
+
+(defn- decision-params [{:keys [images provider-options] :as params} limit]
+  (let [assets (into {}
+                     (map (fn [[id image]]
+                            (let [{:image/keys [data mime-type]} (image-part image limit true)
+                                  format (case mime-type
+                                           "image/png" "png"
+                                           "image/jpeg" "jpg"
+                                           (fail! :llm/unsupported-image "Jev decisions accept PNG or JPEG images."))]
+                              [(json-id id) {:type "image" :format format :data_base64 data}])))
+                     images)
+        params (-> params
+                   (dissoc :images)
+                   (set/rename-keys {:input :state})
+                   (update :questions decision-questions))]
+    (when (and (seq assets) (get-in provider-options [:extra_body :assets]))
+      (fail! :llm/invalid-input "Supply images through :images, without overriding provider assets."))
+    (cond-> params
+      (seq assets) (assoc-in [:provider-options :extra_body :assets] assets))))
+
+
+(defn- sdk-request [{:keys [operation input] :as options} request-ns limit structured]
+  (let [params (dissoc options :operation :provider :connection :retry :raw? :max-media-bytes)]
+    (sdk-keys request-ns
+              (case operation
+                :chat (cond-> (update params :messages #(mapv (fn [msg] (sdk-message msg limit)) %))
+                        structured (assoc :response-format (:format structured)))
+                :decide (decision-params params limit)
+                (:embed :moderate) (-> (cond-> params (string? input) (update :input vector))
+                                       (set/rename-keys {:input :inputs}))
+                :rerank (set/rename-keys params {:input :query})
+                :generate-image (set/rename-keys params {:input :prompt})
+                (:transcribe :speak) params))))
+
+
+(defn- chat-data [{:response/keys [parts finish-reason provider-data tool-calls]} structured]
+  (let [text   (apply str (keep #(when (= :text (:part/type %)) (:text %)) parts))
+        calls? (seq tool-calls)]
+    (when (or (= :content-filter finish-reason)
+              (:refusal provider-data)
               (some :safety/blocked parts))
       (fail! :llm/refusal "The provider refused this request."))
-    (when (#{:length :incomplete} finish)
+    (when (#{:length :incomplete} finish-reason)
       (fail! :llm/truncated "The provider returned incomplete output."))
-    (when-not (or (seq text) (seq (:response/tool-calls response)))
+    (when-not (or (seq text) calls?)
       (fail! :llm/invalid-response "The provider returned no text or tool calls."))
-    (if (and structured (not (seq (:response/tool-calls response))))
-      (try ((:validate structured) text)
-           (catch Exception _ (fail! :llm/invalid-structured-output "The model's output does not satisfy the requested schema.")))
+    (if (and structured (not calls?))
+      (read-structured-output structured text)
       text)))
 
 
-(defn- envelope [{:keys [operation provider model raw?]} response structured]
-  (let [data     (case operation
-                   :chat (chat-data response structured)
-                   :decide {:answers (:decision/answers response)}
-                   :embed (:embed/vectors response)
-                   :moderate (mapv unqualify (:moderation/results response))
-                   :rerank (mapv unqualify (:rerank/results response))
-                   :generate-image (mapv unqualify (:image/images response))
-                   :transcribe (unqualify (into {} (filter #(= "transcription" (namespace (key %)))) response))
-                   :speak {:bytes (:audio/bytes response) :content-type (:audio/content-type response)})
-        metadata (into {}
-                       (keep (fn [[k v]]
-                               (when (and (some? v) (#{"id" "usage" "cost" "finish-reason" "provider-data"} (name k)))
-                                 [(keyword (name k)) (if (#{"usage" "cost"} (name k)) (unqualify v) v)])))
-                       response)
-        model    (or (some (fn [[k v]] (when (= "model" (name k)) v)) response) model)]
-    (cond-> (merge {:provider provider :model model :operation operation :data data} metadata)
-      (seq (:response/tool-calls response))
-      (assoc :tool-calls (mapv #(unqualify (dissoc % :part/type)) (:response/tool-calls response)))
-      ;; Keep signed reasoning and other replay state losslessly, without the raw body.
-      (:response/parts response) (assoc :parts (:response/parts response))
-      raw? (assoc :raw (some (fn [[k v]] (when (= "raw" (name k)) v)) response)))))
+(defn- response-data [operation response structured]
+  (case operation
+    :chat (chat-data response structured)
+    :decide {:answers (:decision/answers response)}
+    :embed (:embed/vectors response)
+    :moderate (mapv plain-keys (:moderation/results response))
+    :rerank (mapv plain-keys (:rerank/results response))
+    :generate-image (mapv plain-keys (:image/images response))
+    :transcribe (plain-keys (filter #(= "transcription" (namespace (key %))) response))
+    :speak {:bytes (:audio/bytes response) :content-type (:audio/content-type response)}))
+
+
+(defn- envelope [{:keys [operation provider model raw?]}
+                 {:response/keys [usage cost finish-reason parts tool-calls] :as response}
+                 response-ns structured]
+  (let [id             (get response (keyword response-ns "id"))
+        reported-model (get response (keyword response-ns "model"))
+        provider-data  (get response (keyword response-ns "provider-data"))]
+    (cond-> {:provider  provider
+             :model     (or reported-model model)
+             :operation operation
+             :data      (response-data operation response structured)}
+      (some? id) (assoc :id id)
+      (some? usage) (assoc :usage (plain-keys usage))
+      (some? cost) (assoc :cost (plain-keys cost))
+      (some? finish-reason) (assoc :finish-reason finish-reason)
+      (some? provider-data) (assoc :provider-data provider-data)
+      (seq tool-calls) (assoc :tool-calls (mapv #(plain-keys (dissoc % :part/type)) tool-calls))
+      parts (assoc :parts parts)
+      raw? (assoc :raw (or (get response (keyword response-ns "raw")) (:response/raw response))))))
+
+
+(defn- check-capabilities! [{:keys [operation tools response-format provider-options images]} provider-id capabilities capability]
+  (when-not (contains? capabilities capability)
+    (fail! :llm/unsupported-capability "This provider does not support the requested operation."))
+  (when (or (= :codex-backend provider-id)
+            (some (fn [node]
+                    (and (map? node)
+                         (some #(true? (get node %)) [:stream :stream? "stream"])))
+                  (tree-seq coll? seq provider-options)))
+    (fail! :llm/unsupported-capability "Streaming backends and streaming options are outside this synchronous action."))
+  (when (or (and tools (not (contains? capabilities :tools)))
+            (and (= :chat operation) response-format (not (contains? capabilities :json-schema))))
+    (fail! :llm/unsupported-capability "This provider does not support the requested chat feature."))
+  (when (and (seq images) (not (#{:typesafe :openrouter} provider-id)))
+    (fail! :llm/unsupported-capability "Image decisions require a Jev-compatible provider.")))
 
 
 (defn request
   "Execute one synchronous operation. Retries are explicit; tools are returned as data."
-  [{:keys [operation provider model connection retry max-media-bytes] :as options}]
+  [{:keys [operation provider model connection retry max-media-bytes response-format images] :as options}]
   (try
-    (when-not (@valid-request? options)
+    (when-not (and (@valid-request? options)
+                   (not (str/blank? model))
+                   (every? (allowed-option-keys operation) (keys options)))
       (fail! :llm/invalid-request "Parameters do not satisfy the operation schema."))
-    (let [{:keys [call prefix capability keys]} (get operations operation)
-          provider-id                  (get {:jev :typesafe :gemini :gemini-native} provider provider)
-          profile                      (when (keyword? provider-id) (sdk/provider-profile provider-id))
-          limit                        (or max-media-bytes 20971520)
-          common                       #{:operation :provider :model :connection :retry :provider-options :raw? :max-media-bytes}
-          _ (when-not (and call
-                           profile
-                           (string? model)
-                           (not (str/blank? model))
-                           (or (nil? connection) (map? connection))
-                           (pos-int? limit)
-                           (empty? (set/difference (set (clojure.core/keys options)) (into common keys))))
-              (fail! :llm/invalid-request "Invalid operation, provider, model or operation parameters."))
-          _ (when-not (contains? (:profile/capabilities profile) capability)
-              (fail! :llm/unsupported-capability "This provider does not support the requested operation."))
-          _ (when (or (= :codex-backend provider-id)
-                      (some (fn [node]
-                              (and (map? node)
-                                   (some #(true? (get node %)) [:stream :stream? "stream"])))
-                            (tree-seq coll? seq (:provider-options options))))
-              (fail! :llm/unsupported-capability "Streaming backends and streaming options are outside this synchronous action."))
-          _ (doseq [[present? feature] [[(:tools options) :tools]
-                                        [(and (= :chat operation) (:response-format options)) :json-schema]]]
-              (when (and present? (not (contains? (:profile/capabilities profile) feature)))
-                (fail! :llm/unsupported-capability "This provider does not support the requested chat feature.")))
-          _ (when (and retry (not (map? retry)))
-              (fail! :llm/invalid-retry "Retries require an explicit configuration map."))
-          _ (when (and (seq (:images options)) (not (#{:typesafe :openrouter} provider-id)))
-              (fail! :llm/unsupported-capability "Image decisions require a Jev-compatible provider."))
-          {:keys [request structured]} (request-data options prefix limit)
-          config                       (cond-> connection
-                                         (and (= :decide operation) (seq (:images options)))
-                                         (update :headers #(auth/merge-headers % {"TypeSafe-Danger-Zone-Images" "true"})))
-          response                     (call provider-id request :config config :retry (when retry (qualify "retry" retry)))]
-      (envelope options response structured))
+    (let [{:keys [call capability request-ns response-ns]} (operations operation)
+          provider-id (get {:jev :typesafe :gemini :gemini-native} provider provider)
+          profile     (sdk/provider-profile provider-id)]
+      (when-not profile
+        (fail! :llm/invalid-request "Unknown LLM provider."))
+      (check-capabilities! options provider-id (:profile/capabilities profile) capability)
+      (let [structured (when (and (= :chat operation) response-format) (structured-output response-format))
+            request    (sdk-request options request-ns (or max-media-bytes 20971520) structured)
+            config     (cond-> connection
+                         (seq images) (update :headers #(auth/merge-headers % {"TypeSafe-Danger-Zone-Images" "true"})))
+            response   (call provider-id request :config config :retry (when retry (sdk-keys "retry" retry)))]
+        (envelope options response response-ns structured)))
     (catch InterruptedException _
       (.interrupt (Thread/currentThread))
       (throw (InterruptedException. "LLM request interrupted.")))
-    (catch java.util.concurrent.CancellationException _
-      (throw (java.util.concurrent.CancellationException. "LLM request cancelled.")))
+    (catch CancellationException _
+      (throw (CancellationException. "LLM request cancelled.")))
     (catch Exception e
       ;; Provider exceptions can embed credentials, headers, media and nested causes.
       (let [data (ex-data e)]

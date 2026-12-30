@@ -2,6 +2,8 @@
   (:require
    [clojure.test :refer [deftest is testing]]
    [collet.action :as action]
+   [collet.actions.slicer :as slicer]
+   [collet.arrow :as arrow]
    [collet.artifact :as artifact]
    [collet.core :as collet]
    [collet.runtime :as runtime]
@@ -11,10 +13,11 @@
    [datalevin.core :as d]
    [tech.v3.dataset :as ds])
   (:import
+   [java.io Closeable File]
    [java.nio.file FileVisitOption Files LinkOption Path]
    [java.nio.file.attribute FileAttribute]
    [java.util UUID]
-   [java.util.concurrent AbstractExecutorService]))
+   [java.util.concurrent AbstractExecutorService Executors Future ThreadPoolExecutor TimeUnit]))
 
 
 (def task-gate (atom nil))
@@ -52,7 +55,8 @@
 
 
 (defn store? [value]
-  (satisfies? store/Store value))
+  (and (satisfies? store/PipelineStore value)
+       (satisfies? store/RunStore value)))
 
 
 (defn rows []
@@ -99,24 +103,24 @@
 (defn- faulting-store
   [delegate fault]
   (reify
-   store/Store
-   (close! [_]
-     (store/close! delegate))
+   store/PipelineStore
    (save-pipeline! [_ ctx pipeline]
      (store/save-pipeline! delegate ctx pipeline))
    (load-pipeline [_ name]
      (store/load-pipeline delegate name))
    (load-pipeline [_ name version]
      (store/load-pipeline delegate name version))
-   (list-pipelines [_ limit]
-     (store/list-pipelines delegate limit))
-   (list-runs [_ limit]
-     (store/list-runs delegate limit))
+
+   store/RunStore
+   (close! [_]
+     (store/close! delegate))
    (create-run! [_ run task-runs]
      (store/create-run! delegate run task-runs))
    (get-run [_ run-id]
      (store/get-run delegate run-id))
    (get-task-runs [_ run-id]
+     (when-let [error (fault :get-task-runs {:run/id run-id})]
+       (throw error))
      (store/get-task-runs delegate run-id))
    (update-run! [_ run-id changes]
      (when-let [error (fault :update-run changes)]
@@ -137,12 +141,8 @@
                               :retained-task-ids retained-task-ids})]
        (throw error))
      (store/finalize-run! delegate run-id run-changes retained-task-ids))
-   (get-task-output [_ task-id]
-     (store/get-task-output delegate task-id))
    (get-artifact [_ artifact-id]
-     (store/get-artifact delegate artifact-id))
-   (get-lineage [_ task-id direction]
-     (store/get-lineage delegate task-id direction))))
+     (store/get-artifact delegate artifact-id))))
 
 
 (defn gated-one
@@ -291,7 +291,7 @@
        (delete-store! path)))))
 
 
-(deftest task-future-is-registered-before-execution
+(deftest task-future-remains-registered-through-execution
   (let [run-id       (random-uuid)
         task-id      (random-uuid)
         task-name    :fast
@@ -316,26 +316,64 @@
        (fn [_ _ changes]
          (merge task changes))
        #'runtime/execute-run-task!
-       (fn [_ _ started-task]
-         (swap! task-futures dissoc (:name started-task)))}
+       (fn [_ _ started-task _]
+         (let [^Future future (get @task-futures (:name started-task))]
+           (when (is (some? future))
+             (is (.cancel future false))
+             (is (identical? future (get @task-futures (:name started-task)))))))}
       #(do
-         (#'runtime/start-ready-task! ctx run-id task)
+         (#'runtime/start-ready-task! ctx run-id task {})
          (is (empty? @task-futures))))))
 
 
+(deftest run-finalizes-when-a-task-is-cancelled-before-start
+  (let [path     (temporary-store-path)
+        ^ThreadPoolExecutor executor (Executors/newFixedThreadPool 1)
+        ctx      (assoc (collet/context {:data-dir path}) :executor executor)
+        pipeline (collet/compile-pipeline
+                  {:name  :cancel-before-start
+                   :tasks [{:name    :queued
+                            :actions [{:name :queued
+                                       :type :custom
+                                       :fn   'collet.runtime-test/record-execution}]}]})]
+    (try
+      (reset! task-executions 0)
+      (let [run        (collet/start ctx pipeline {})
+            completion (get-in @(:runs ctx) [(:run/id run) :completion])]
+        ;; The scheduler occupies the only worker, so the task must stay queued.
+        (when (is (wait-until #(not (.isEmpty (.getQueue executor)))))
+          (collet/stop run)
+          (when (is (wait-until #(realized? completion)) "The run finalizes after the queued task is cancelled.")
+            (is (= :stopped (:run/status @run)))
+            (is (= :interrupted (task-status ctx run :queued)))
+            (.shutdown executor)
+            (is (.awaitTermination executor 5 TimeUnit/SECONDS))
+            (is (zero? @task-executions)))))
+      (finally
+       (collet/close ctx)
+       (delete-store! path)))))
+
+
 (deftest durable-run-executes-through-the-store
-  (let [path      (temporary-store-path)
-        callbacks (atom [])
-        db        (datalevin/store {:dir (str path)})
-        ctx       (collet/context
-                   {:store            db
-                    :on-task-start    #(swap! callbacks conj [:start (:task/name %)])
-                    :on-task-complete #(swap! callbacks conj
-                                         [:complete (:task/name %)])})]
+  (let [path             (temporary-store-path)
+        callbacks        (atom [])
+        snapshot-readers (atom #{})
+        db               (datalevin/store {:dir (str path)})
+        observed-store   (faulting-store db
+                                         (fn [operation _]
+                                           (when (= :get-task-runs operation)
+                                             (swap! snapshot-readers conj (Thread/currentThread)))
+                                           nil))
+        ctx              (collet/context
+                          {:store            observed-store
+                           :on-task-start    #(swap! callbacks conj [:start (:task/name %)])
+                           :on-task-complete #(swap! callbacks conj
+                                                [:complete (:task/name %)])})]
     (try
       (let [run    (collet/start ctx (basic-pipeline) {:secret "not-persisted"})
             result @run
             tasks  (store/get-task-runs db (:run/id result))]
+        (is (= 1 (count @snapshot-readers)) "The scheduler owns the task snapshot reads.")
         (is (instance? UUID (:run/id result)))
         (is (= :done (:run/status result)))
         (is (= {:pipeline/name :orders :pipeline/version 1}
@@ -357,6 +395,31 @@
                (set @callbacks)))
         (is (not-any? #(contains? % :secret) (cons result tasks)))
         (is (not-any? #(contains? % :result) (cons result tasks))))
+      (finally
+       (collet/close ctx)
+       (delete-store! path)))))
+
+
+(deftest run-lookup-preserves-nil-and-false
+  (let [path     (temporary-store-path)
+        ctx      (collet/context {:data-dir path})
+        values   {:nil-result nil :false-result false}
+        pipeline (collet/compile-pipeline
+                  {:name  :result-cache
+                   :tasks (mapv (fn [[task-name value]]
+                                  {:name       task-name
+                                   :keep-state true
+                                   :actions    [{:name :value :type :clj/identity :params [value]}]})
+                                values)})]
+    (try
+      (let [run     (collet/start ctx pipeline {})
+            result  @run
+            results @(get-in @(:runs ctx) [(:run/id result) :results])]
+        (is (= :done (:run/status result)))
+        (doseq [[task-name value] values]
+          (is (= {:output/value value} (get results task-name)))
+          (is (= value (get run task-name ::missing))))
+        (is (= ::missing (get run :missing-task ::missing))))
       (finally
        (collet/close ctx)
        (delete-store! path)))))
@@ -696,7 +759,7 @@
         (is (= :dataset (:artifact/kind artifact)))
         (is (= 0 (:artifact/records artifact)))
         (is (empty? (:extract run)) "An empty artifact must not trigger :not-empty? conditions")
-        (is (= [:id] (mapv :key (-> run :extract meta :arrow-columns :fields))))
+        (is (= [:id] (mapv :key (-> run :extract stream/schema :fields))))
         (is (empty? (mapcat ds/rows (:extract run)))))
       (finally
        (collet/close ctx)
@@ -763,8 +826,12 @@
             task      (first (store/get-task-runs (:store ctx) run-id))
             output    (:task/output task)
             artifact  (store/get-artifact (:store ctx) (second output))
-            directory (artifact-directory ctx artifact)]
+            directory (artifact-directory ctx artifact)
+            results   (get-in @(:runs ctx) [run-id :results])
+            cached    (:extract @results)
+            clears    (atom 0)]
         (is (= :artifact/id (first output)))
+        (is (= #{:output/artifact} (set (keys cached))))
         (is (not (collet/arrow-task-result? (:extract run))))
         (is (= [{:id 1} {:id 2}]
                (mapv #(into {} %) (mapcat ds/rows (:extract run)))))
@@ -772,7 +839,10 @@
                (mapv #(into {} %)
                      (mapcat ds/rows (collet/read-output ctx output)))))
         (is (Files/exists directory (make-array LinkOption 0)))
+        (add-watch results ::clear-count (fn [_ _ _ _] (swap! clears inc)))
         (collet/close ctx)
+        (is (= 1 @clears))
+        (is (= ::missing (get run :extract ::missing)))
         (is (not (Files/exists directory
                                (make-array LinkOption 0))))
         (let [reopened (collet/context {:data-dir path})]
@@ -923,7 +993,7 @@
        (delete-store! path)))))
 
 
-(deftest persistence-failure-stops-scheduling-and-fails-the-run
+(defn- assert-uncommitted-publication [producer]
   (let [path              (temporary-store-path)
         persistence-error (ex-info "task write failed" {})
         db                (datalevin/store {:dir (str path)})
@@ -945,7 +1015,7 @@
                               :keep-state true
                               :actions    [{:name :first
                                             :type :custom
-                                            :fn   'collet.runtime-test/record-execution}]}
+                                            :fn   producer}]}
                              {:name :second
                               :inputs [:first]
                               :actions
@@ -969,11 +1039,19 @@
                                       (make-array FileVisitOption 0))]
           (let [entries (vec (iterator-seq (.iterator paths)))]
             (is (= artifact-dir (:artifact-dir ctx)))
+            (when (= producer 'collet.runtime-test/counted-rows)
+              (is (some #(= "data.parquet" (str (.getFileName ^Path %))) entries)))
             (is (some #(= "manifest.edn" (str (.getFileName ^Path %)))
                       entries)))))
       (finally
        (collet/close ctx)
        (delete-store! path)))))
+
+
+(deftest persistence-failure-stops-scheduling-and-fails-the-run
+  (doseq [producer '[collet.runtime-test/record-execution collet.runtime-test/counted-rows]]
+    (testing (str producer)
+      (assert-uncommitted-publication producer))))
 
 
 (deftest a-failed-task-cannot-race-the-run-to-done
@@ -1249,6 +1327,22 @@
        (delete-store! path)))))
 
 
+(deftest unretained-sequence-output-opens-one-cursor
+  (let [opens  (atom 0)
+        task   {:name :leaf}
+        source (reify
+                clojure.lang.Sequential
+                clojure.lang.Seqable
+                (seq [_]
+                  (swap! opens inc)
+                  (seq [{:id 1}])))
+        output (runtime/scratch-output! nil {:tasks [task]} task source)]
+    (try
+      (is (identical? source (runtime/read-scratch-output output)))
+      (is (= 1 @opens))
+      (finally (runtime/close-scratch-output! output)))))
+
+
 (deftest scratch-handoff-uses-normal-format-and-releases-artifacts
   (let [path (temporary-store-path)]
     (try
@@ -1400,3 +1494,643 @@
               (is (= 12 @seen)))
             (finally (runtime/close-scratch-output! output)))))
       (finally (delete-store! path)))))
+
+
+(deftest empty-output-keeps-schema-from-a-single-source-traversal
+  (let [path          (temporary-store-path)
+        task          {:name :empty :keep-state true}
+        schema        {:version 1 :fields [{:key :id :name "id" :type :int64}]}
+        opens         (atom 0)
+        steps         (atom 0)
+        source-schema (volatile! nil)
+        batches       (stream/view (fn []
+                                     (swap! opens inc)
+                                     [(vary-meta (ds/->dataset []) assoc :collet.schema/schema schema)])
+                                   {})
+        rows          (with-meta (iteration (fn [_]
+                                              (swap! steps inc)
+                                              (vreset! source-schema schema)
+                                              nil))
+                                 {:iteration true :collet.schema/schema source-schema})]
+    (try
+      (doseq [[source traversals] [[batches opens] [rows steps]]]
+        (let [output (runtime/scratch-output! path {:tasks [task]} task source)]
+          (try
+            (let [value (runtime/read-scratch-output output)]
+              (is (= "dataset-batches" (:representation output)))
+              (is (empty? value))
+              (is (= [:id] (mapv :key (-> value stream/schema :fields))))
+              (is (= 1 @traversals)))
+            (finally (runtime/close-scratch-output! output)))))
+      (finally (delete-store! path)))))
+
+
+(deftest arrow-task-result-discovers-reader-columns-without-reopening
+  (let [columns {:version 1 :fields [{:key :id :name "id" :type :int32}]}]
+    (doseq [batches [[] [(ds/->dataset {:id [1 2]}) (ds/->dataset {:id [3]})]]]
+      (stream/with-resources
+       (let [events (atom [])
+             source (stream/managed-view
+                     (fn []
+                       (swap! events conj :open)
+                       (with-meta batches (stream/schema-meta {:collet/close #(swap! events conj :close)} columns)))
+                     {})
+             result (collet/handle-task-result :reader source {:keep-result true :use-arrow true})]
+         (is (= [:open :close] @events))
+         (when (is (collet/arrow-task-result? result))
+           (let [data (collet/arrow->dataset result)]
+             (is (= [:int32] (mapv :type (:fields (stream/schema data)))))
+             (is (= (mapv ds/row-count batches) (mapv ds/row-count data)))
+             (is (= (mapcat :id batches) (mapcat :id data))))))))))
+
+
+(deftest scratch-output-decodes-input-before-applying-output-columns
+  (let [path    (temporary-store-path)
+        columns {:version 1 :fields [{:key :app/id :name "source_id" :type :int32}]}
+        task    {:name          :rename
+                 :keep-state    true
+                 :arrow-columns {:version 1 :fields [{:key :app/id :name "target_id" :type :int64}]}}
+        batch   (ds/->dataset {:source_id [7 9]})
+        typed   (vary-meta batch merge (stream/declared-meta columns))]
+    (try
+      (doseq [source [(stream/view #(with-meta [batch] (stream/declared-meta columns)) {})
+                      (stream/view (constantly [typed]) {})
+                      (with-meta [typed] {:iteration true})
+                      typed]]
+        (let [output (runtime/scratch-output! path {:tasks [task]} task source)]
+          (try
+            (let [value (runtime/read-scratch-output output)]
+              (is (= [["target_id" :int64]] (mapv (juxt :name :type) (:fields (stream/schema value)))))
+              (is (= [7 9] (mapv :app/id (stream/rows value)))))
+            (finally (runtime/close-scratch-output! output)))))
+      (finally (delete-store! path)))))
+
+
+(deftest scratch-output-closes-the-reader-on-append-failure
+  (let [path    (temporary-store-path)
+        task    {:name :failing :keep-state true}
+        reads   (atom 0)
+        closes  (atom 0)
+        files   (atom [])
+        failure (ex-info "Append failed" {})
+        cleanup (ex-info "Reader close failed" {})
+        batch   (ds/->dataset {:id [1 2]})]
+    (try
+      (stream/with-resources
+       (let [source (stream/managed-view
+                     #(with-meta (iteration (fn [i] (when (< i 2) i))
+                                            :initk 0
+                                            :kf inc
+                                            :vf (fn [_] (swap! reads inc) batch))
+                                 {:collet/close (fn []
+                                                  (when (= 1 (swap! closes inc))
+                                                    (throw cleanup)))})
+                     {})]
+         (with-redefs [stream/byte-target 1
+                       arrow/make-writer  (fn [target _]
+                                            (swap! files conj target)
+                                            (reify
+                                             arrow/PWriter
+                                             (write [_ _] (throw failure))
+
+                                             Closeable
+                                             (close [_])))]
+           (is (identical? failure
+                           (try (runtime/scratch-output! path {:tasks [task]} task source)
+                                (catch Exception e e)))))
+         (is (= 1 @reads) "The failed first batch must not pull the next batch.")
+         (is (= 1 @closes))
+         (is (= [cleanup] (vec (.getSuppressed ^Throwable failure))))
+         (is (= 1 (count @files)))
+         (is (not-any? #(.exists ^File %) @files))
+         (is (empty? (filter #(.isFile ^File %) (file-seq (.toFile path)))))
+         (is (= [2 2] (mapv ds/row-count source)))
+         (is (= 3 @reads))
+         (is (= 2 @closes))))
+      (finally (delete-store! path)))))
+
+
+(deftest task-output-preserves-write-failure-when-close-also-fails
+  (doseq [mode [:public :scratch]]
+    (let [path    (temporary-store-path)
+          task    {:name :failed-write :keep-state true}
+          target  (atom nil)
+          primary (ex-info "append failed" {})
+          cleanup (ex-info "close failed" {})
+          closes  (atom 0)]
+      (try
+        (with-redefs [arrow/make-writer
+                      (fn [file _]
+                        (reset! target file)
+                        (reify
+                         arrow/PWriter
+                         (write [_ _] (throw primary))
+
+                         Closeable
+                         (close [_] (swap! closes inc) (throw cleanup))))]
+          (is (identical? primary
+                          (try (case mode
+                                 :scratch (runtime/scratch-output! path {} task [{:id 1}])
+                                 :public (collet/handle-task-result :failed-write [{:id 1}] {:use-arrow true :keep-result true}))
+                               (catch Throwable t t))))
+          (is (= [cleanup] (vec (.getSuppressed ^Throwable primary))))
+          (is (= 1 @closes))
+          (is (not (.exists ^File @target))))
+        (finally (delete-store! path))))))
+
+
+(deftest runtime-first-flush-is-independent-of-regular-batch-size
+  (let [rows        (mapv #(hash-map :id %) (range 4301))
+        writes      (atom [])
+        make-writer arrow/make-writer
+        task        {:name :boundaries :keep-state true}
+        path        (temporary-store-path)]
+    (try
+      (with-redefs [arrow/make-writer        (fn [file columns]
+                                               (let [^Closeable writer (make-writer file columns)]
+                                                 (reify
+                                                  arrow/PWriter
+                                                  (write [_ batch]
+                                                    (swap! writes conj (count batch))
+                                                    (arrow/write writer batch))
+
+                                                  Closeable
+                                                  (close [_] (.close writer)))))
+                    artifact/publish-output! (fn [_ _ _ _] nil)]
+        (runtime/scratch-output! path {} task rows)
+        (is (= [200 4096 5] @writes))
+        (reset! writes [])
+        (stream/with-resources
+         (let [result (collet/handle-task-result :boundaries rows {:keep-result true :use-arrow true})]
+           (try (is (= [4096 205] @writes))
+                (finally (.delete ^File (.-file ^collet.runtime.ArrowTaskResult result)))))))
+      (finally (delete-store! path)))))
+
+
+(deftest failed-iteration-closes-and-deletes-the-open-arrow-output
+  (let [path        (temporary-store-path)
+        task        {:name :interrupted-output :keep-state true}
+        failure     (ex-info "Iteration failed" {})
+        source      (with-meta (iteration (fn [i] (if (< i 2) i (throw failure)))
+                                          :initk 0
+                                          :kf inc
+                                          :vf (fn [i] {:id i}))
+                               {:iteration true})
+        make-writer arrow/make-writer
+        file        (volatile! nil)
+        closed?     (volatile! false)]
+    (try
+      (with-redefs [stream/byte-target 32
+                    arrow/make-writer  (fn [target schema]
+                                         (vreset! file target)
+                                         (let [^Closeable writer (make-writer target schema)]
+                                           (reify
+                                            arrow/PWriter
+                                            (write [_ batch] (arrow/write writer batch))
+
+                                            Closeable
+                                            (close [_]
+                                              (.close writer)
+                                              (vreset! closed? true)))))]
+        (is (identical? failure
+                        (try (runtime/scratch-output! path {:tasks [task]} task source)
+                             (catch Exception e e))))
+        (is @closed?)
+        (is (some? @file))
+        (when-let [^File target @file]
+          (is (not (.exists target)))))
+      (finally (delete-store! path)))))
+
+
+(deftest scratch-close-drains-all-readers-before-deleting-once
+  (let [path    (temporary-store-path)
+        events  (atom [])
+        failure (ex-info "reader failed" {})
+        output  (runtime/scratch-output! path {} {:name :x :keep-state true} [{:id 1}])
+        delete! artifact/delete-artifacts!
+        readers (atom [])]
+    (try
+      (with-redefs [artifact/read-artifact
+                    (fn [_ _]
+                      (let [id (count @readers)]
+                        (stream/managed-view (constantly [])
+                                             {}
+                                             #(do (swap! events conj id)
+                                                  (when (zero? id) (throw failure))))))
+                    artifact/delete-artifacts!
+                    (fn [dir artifacts] (swap! events conj :delete) (delete! dir artifacts))]
+        (dotimes [_ 2] (swap! readers conj (runtime/read-scratch-output output)))
+        (is (identical? failure
+                        (try (runtime/close-scratch-output! output)
+                             (catch Exception e e))))
+        (is (= [1 0 :delete] @events))
+        (runtime/close-scratch-output! output)
+        (is (= [1 0 :delete] @events))
+        (is (thrown? IllegalStateException (runtime/read-scratch-output output))))
+      (is (not-any? #(.isFile ^File %) (file-seq (.toFile path))))
+      (finally (delete-store! path)))))
+
+
+(deftest scratch-reads-also-respect-the-calling-scope
+  (let [path   (temporary-store-path)
+        output (runtime/scratch-output! path {} {:name :rows :keep-state true} [{:id 1}])]
+    (try
+      (let [expired (stream/with-resources (runtime/read-scratch-output output))
+            sibling (runtime/read-scratch-output output)]
+        (is (thrown? Exception (seq expired)))
+        (is (= [1] (mapv :id (stream/rows sibling))))
+        (runtime/close-scratch-output! output)
+        (is (thrown? Exception (seq sibling))))
+      (finally (runtime/close-scratch-output! output) (delete-store! path)))))
+
+
+(defn- scratch-rows [path task input]
+  (let [output (runtime/scratch-output! path {:tasks [task]} task input)]
+    (try
+      (mapv #(into {} %) (stream/rows (runtime/read-scratch-output output)))
+      (finally (runtime/close-scratch-output! output)))))
+
+
+(deftest scratch-preserves-overlapping-physical-names-and-mapped-aliases
+  (let [path    (temporary-store-path)
+        task    {:name :alias :keep-state true}
+        swapped {:version 1 :fields [{:key :b :name "a" :type :int64} {:key :a :name "b" :type :int64}]}
+        alias   {:version 1 :fields [{:key :item/id :name "item_id" :type :int64}]}
+        output  {:version 1 :fields [{:key :item/id :name "new_id" :type :int64} {:key :got :name "got" :type :int64}]}]
+    (try
+      (doseq [[columns rows] [[swapped [{:b 1 :a 2}]] [alias [{:item/id 7} {:item/id 9}]]]]
+        (let [file (.resolve path "source.arrow")]
+          (with-open [writer ^Closeable (arrow/make-writer file columns)]
+            (arrow/write writer rows))
+          (stream/with-resources
+           (let [source (arrow/read-dataset file columns)
+                 batch  (first source)]
+             (is (= (stream/schema source) (stream/schema batch)))
+             (is (stream/physical? batch))
+             (is (= rows (scratch-rows path task source)))
+             (when (= columns alias)
+               (doseq [opts [task (assoc task :arrow-columns output)]]
+                 (let [mapped (slicer/do-map-with source {:with (fn [r] {:got (:item/id r)})})]
+                   (is (= [{:item/id 7 :got 7} {:item/id 9 :got 9}] (scratch-rows path opts mapped))))))))))
+      (finally (delete-store! path)))))
+
+
+(deftest mapped-replacement-reserves-its-physical-name
+  (let [path    (temporary-store-path)
+        task    {:name :alias :keep-state true}
+        columns {:version 1 :fields [{:key :b :name "a" :type :int64} {:key :a :name "b" :type :int64}]}
+        source  (with-meta (ds/->dataset {:a [1 2] :b [3 4]}) (stream/declared-meta columns))]
+    (try
+      (stream/with-resources
+       (let [mapped (slicer/do-map-with [source] {:with (fn [{:keys [b]}] {:b (str b)})})]
+         (is (= [{:b "1" :a 3} {:b "2" :a 4}] (scratch-rows path task mapped)))))
+      (finally (delete-store! path)))))
+
+
+(defn- standalone-rows [input]
+  (let [result (collet/handle-task-result :lists input {:use-arrow true :keep-result true})]
+    (try
+      (stream/with-resources
+       (mapv #(into {} %) (stream/rows (collet/arrow->dataset result))))
+      (finally (.delete ^File (.-file ^collet.runtime.ArrowTaskResult result))))))
+
+
+(defn- single-use [values opens]
+  (let [it (.iterator ^Iterable values)]
+    (eduction (map identity)
+              (reify
+               Iterable
+               (iterator [_] (swap! opens inc) it)))))
+
+
+(deftest absent-batches-do-not-terminate-record-output
+  (doseq [input [[nil [{:id 1}] [{:id 2}]]
+                 [[{:id 1}] nil [{:id 2}] nil]
+                 (with-meta [[{:id 1}] nil [{:id 2}]] {:ds-seq true})]]
+    (is (= [1 2] (mapv :id (standalone-rows input)))))
+  (let [opens (atom 0)
+        input (single-use [{:id 1} {:id 2}] opens)]
+    (is (= [1 2] (mapv :id (standalone-rows [nil input]))))
+    (is (= 1 @opens)))
+  (is (= :non-record-result
+         (try (standalone-rows [[{:id 1} nil {:id 2}]])
+              (catch clojure.lang.ExceptionInfo e (:reason (ex-data e)))))))
+
+
+(deftest empty-batches-preserve-the-next-declaration
+  (let [columns  {:version 1 :fields [{:key :id :name "external" :type :int32}]}
+        logical  (with-meta [{:id 7}] (stream/schema-meta {} columns))
+        physical (with-meta (ds/->dataset {:external [7]}) (stream/declared-meta columns))]
+    (doseq [batch [logical physical]]
+      (stream/with-resources
+       (let [result (collet/handle-task-result :alias [[] (ds/->dataset []) batch] {:use-arrow true :keep-result true})]
+         (try
+           (let [data (collet/arrow->dataset result)]
+             (is (= [[:id "external" :int32]] (mapv (juxt :key :name :type) (:fields (stream/schema data)))))
+             (is (= [7] (mapv :external (stream/rows data)))))
+           (finally (.delete ^File (.-file ^collet.runtime.ArrowTaskResult result)))))))))
+
+
+(deftest both-writers-find-the-first-declared-dataset
+  (let [path    (temporary-store-path)
+        columns {:version 1 :fields [{:key :id :name "external" :type :int32}]}
+        batch   (with-meta (ds/->dataset {:external [7]}) (stream/declared-meta columns))]
+    (try
+      (doseq [kind [:nil :dataset :iterator]]
+        (stream/with-resources
+         (let [source #(case kind
+                         :nil [nil batch]
+                         :dataset [(ds/->dataset []) batch]
+                         :iterator (with-meta [(eduction identity []) batch] {:ds-seq true}))
+               result (try (standalone-rows (source)) (catch Exception e (ex-message e)))]
+           (is (= [{:external 7}] result) kind)
+           (let [out (runtime/scratch-output! path {} {:name :alias :keep-state true} (source))]
+             (try (let [reader (runtime/read-scratch-output out)]
+                    (is (= [[:id "external" :int32]] (mapv (juxt :key :name :type) (:fields (stream/schema reader)))) kind)
+                    (is (= [7] (mapv :id (stream/rows reader))) kind))
+                  (finally (runtime/close-scratch-output! out)))))))
+      (finally (delete-store! path)))))
+
+
+(defn- partition-lists [input]
+  (slicer/prep-dataset {:sequence input :apply [[:partition {:size 100 :as :group}]]}))
+
+
+(deftest writer-validation-does-not-escape-task-handoff
+  (stream/with-resources
+   (doseq [data [[{:tags ["ok"]}] (partition-lists [(ds/->dataset [{:tags ["ok"]}])])]]
+     (let [result (collet/handle-task-result :lists data {:use-arrow true :keep-result true})]
+       (try
+         (let [columns (stream/schema (collet/arrow->dataset result))]
+           (is (not-any? #(or (:collet.arrow/strict? (meta %)) (:collet.schema/strict-lists (meta %)))
+                         (tree-seq coll? seq columns))))
+         (finally (.delete ^File (.-file ^collet.runtime.ArrowTaskResult result))))))))
+
+
+(deftest failed-reader-close-aborts-the-spill
+  (doseq [sink [:public :scratch]]
+    (let [path   (temporary-store-path)
+          task   {:name :lists :keep-state true}
+          error  (ex-info "Reader close failed" {})
+          closes (atom 0)
+          files  (atom [])
+          open   arrow/open-spill!
+          data   (with-meta [{:tags (eduction (map str) (range 401))}]
+                            {:collet/close #(do (swap! closes inc) (throw error))})]
+      (try
+        (with-redefs [arrow/open-spill! (fn [& args]
+                                          (let [out (apply open args)]
+                                            (swap! files conj (:file out))
+                                            out))]
+          (is (identical? error
+                          (try (if (= sink :public) (standalone-rows data) (scratch-rows path task data))
+                               (catch Throwable t t))))
+          (is (= 1 @closes (count @files)))
+          (is (not-any? #(.exists ^File %) @files)))
+        (finally (delete-store! path))))))
+
+
+(deftest sampled-cells-finish-before-their-reader-closes
+  (let [path    (temporary-store-path)
+        task    {:name :lists :keep-state true}
+        tags    (mapv str (range 401))
+        columns (arrow/infer-schema! [{:id 1 :tags ["a"]}])]
+    (try
+      (doseq [kind [:plain :managed-rows :batches :typed :mapped :partition]
+              sink [:public :scratch]]
+        (stream/with-resources
+         (let [closed   (atom 0)
+               opens    (atom 0)
+               values   (eduction (map (fn [x]
+                                         (when (pos? @closed) (throw (ex-info "Closed before replay" {})))
+                                         x))
+                                  (single-use tags opens))
+               row      {:id 1 :tags values}
+               metadata {:collet/close #(swap! closed inc)}
+               source   (stream/managed-view #(with-meta [(ds/->dataset [row])] metadata)
+                                             (if (#{:mapped :typed} kind) (stream/schema-meta {} columns) {}))
+               data     (case kind
+                          :plain (with-meta [row] metadata)
+                          :managed-rows (stream/managed-seq (fn [] [row]) {} (:collet/close metadata))
+                          :mapped (slicer/do-map-with source {:with (fn [_] {:n 1})})
+                          :partition (partition-lists source)
+                          source)
+               rows     (try (if (= :public sink) (standalone-rows data) (scratch-rows path task data))
+                             (catch Exception e (ex-message e)))
+               result   (if (= :partition kind) (get-in rows [0 :group 0 :tags]) (get-in rows [0 :tags]))]
+           (is (= 401 (count result)) [kind sink (when (string? rows) rows)])
+           (when result (is (= tags result)))
+           (is (= 1 @opens @closed) [kind sink]))))
+      (finally (delete-store! path)))))
+
+
+(deftest partition-preserves-inferred-list-validation
+  (doseq [kind       [:new :replaced :late :untouched]
+          partition? [false true]]
+    (stream/with-resources
+     (let [declared? (not= kind :new)
+           columns   (arrow/infer-schema! [(cond-> {:id 1} declared? (assoc :tags ["old"]))])
+           batch     (fn [ids tags]
+                       (ds/->dataset (cond-> {:id ids} declared? (assoc :tags (repeat (count ids) tags)))))
+           source    (with-meta [(batch (range 200) ["old"]) (batch [200] [42])]
+                                (stream/schema-meta {} columns))
+           opens     (atom 0)
+           values    (single-use ["ok" 42] opens)
+           mapped    (slicer/do-map-with source
+                                         {:with (fn [{:keys [id]}]
+                                                  (cond
+                                                    (= kind :untouched) {:n 1}
+                                                    (= id 200) {:tags values}
+                                                    (= kind :late) {}
+                                                    :else {:tags ["ok"]}))})
+           data      (if partition? (partition-lists mapped) mapped)
+           outcome   (try (let [row (last (standalone-rows data))]
+                            (:tags (if partition? (last (:group row)) row)))
+                          (catch clojure.lang.ExceptionInfo e (select-keys (ex-data e) [:reason :path])))]
+       (if (= kind :untouched)
+         (is (= ["42"] outcome))
+         (do (is (= {:reason :mixed-values :path [:tags 1]} outcome) [kind partition?])
+             (is (= 1 @opens))))))))
+
+
+(deftest inferred-batches-replay-their-sampled-cells
+  (let [path    (temporary-store-path)
+        task    {:name :lists :keep-state true}
+        columns (arrow/infer-schema! [{:id 1 :tags ["a"]}])]
+    (try
+      (doseq [kind [:records :dataset :mapped]
+              sink [:public :scratch]]
+        (stream/with-resources
+         (let [opens  (atom 0)
+               tags   (mapv str (range 401))
+               row    {:id 1 :tags (single-use tags opens)}
+               batch  (ds/->dataset [row])
+               source (with-meta [batch (ds/->dataset [{:id 2 :tags ["old"]}])]
+                                 (stream/schema-meta {} columns))
+               input  (case kind
+                        :records (if (= sink :public) [[row]] (with-meta [[row]] {:ds-seq true}))
+                        :dataset [batch]
+                        :mapped (slicer/do-map-with source {:with #(if (= 2 (:id %)) {:tags ["new"]} {})}))
+               rows   (if (= sink :public) (standalone-rows input) (scratch-rows path task input))]
+           (is (= tags (:tags (first rows))) [kind sink])
+           (when (= kind :mapped) (is (= ["new"] (:tags (second rows)))))
+           (is (= 1 @opens) [kind sink]))))
+      (finally (delete-store! path)))))
+
+
+(deftest sampling-closes-the-reader-on-cell-failure
+  (let [closed  (atom 0)
+        failure (ex-info "bad list" {})
+        values  (eduction (map (fn [_] (throw failure))) [1])]
+    (stream/with-resources
+     (let [source (stream/managed-view
+                   #(with-meta [(ds/->dataset [{:tags values}])] {:collet/close (fn [] (swap! closed inc))})
+                   {})]
+       (is (identical? failure (try (standalone-rows source) (catch Throwable t t))))
+       (is (= 1 @closed))))
+    (is (= 1 @closed))))
+
+
+(deftest single-use-sampling-charges-prefix-bytes-before-spilling
+  (let [path    (temporary-store-path)
+        task    {:name :lists :keep-state true}
+        columns (arrow/infer-schema! [{:id 1}])
+        open    arrow/open-spill!
+        values  (mapv #(str % (.repeat "x" 256)) (range 12))]
+    (try
+      (doseq [mapped? [false true]
+              budget  [1 1024]]
+        (stream/with-resources
+         (let [reads   (atom 0)
+               opens   (atom 0)
+               at-open (atom nil)
+               tags    (fn [_] {:tags (eduction (map (fn [s] (swap! reads inc) s)) (single-use values opens))})
+               source  (with-meta [(ds/->dataset {:id (range 12)})] (stream/schema-meta {} columns))
+               input   (if mapped? (slicer/do-map-with source {:with tags}) (mapv tags (range 12)))]
+           (with-redefs [stream/byte-target budget
+                         arrow/open-spill!  (fn [& args] (reset! at-open @reads) (apply open args))]
+             (is (= (repeat 12 values) (map :tags (scratch-rows path task input))))
+             (is (<= 1 @at-open (inc (quot budget 256))) [mapped? budget])
+             (is (= 12 @opens))
+             (is (= 144 @reads))))))
+      (finally (delete-store! path)))))
+
+
+(deftest mapped-validation-respects-untouched-declarations
+  (let [columns (arrow/infer-schema! [{:id 1 :tags ["old"] :new ["old"]}])
+        batch   (ds/->dataset [{:id 1 :tags [42] :new ["old"]}])
+        source  (with-meta [batch] (stream/schema-meta {} columns))
+        mapped  (slicer/do-map-with source {:with (fn [_] {:new ["changed"]})})]
+    (stream/with-resources
+     (is (= [{:id 1 :tags ["42"] :new ["changed"]}] (standalone-rows mapped))))))
+
+
+(deftest late-list-replacements-retain-their-byte-estimate
+  (let [columns (arrow/infer-schema! [{:tags ["old"]}])
+        values  [(.repeat "x" 2048)]
+        source  (with-meta [(ds/->dataset {:tags (repeat 200 ["old"])})
+                            (ds/->dataset {:tags [["last"]]})]
+                           (stream/schema-meta {} columns))
+        mapped  (slicer/do-map-with source {:with #(if (= ["last"] (:tags %)) {:tags values} {})})]
+    (stream/with-cursor [cur mapped]
+      (let [{:keys [batches]} (arrow/batch-input cur)
+            actual            (first (:tags (second batches)))]
+        (is (= (stream/estimated-bytes values) (stream/estimated-bytes actual)))
+        (is (= values (vec actual)))))))
+
+
+(deftest inferred-lists-consume-single-use-values-once
+  (let [path    (temporary-store-path)
+        task    {:name :lists :keep-state true}
+        columns {:version 1 :fields [{:key :id :name "id" :type :int64}]}
+        source  (with-meta [(ds/->dataset {:id (range 200)}) (ds/->dataset {:id [200]})]
+                           (stream/schema-meta {} columns))]
+    (try
+      (doseq [mapped? [false true]
+              index   [0 200]
+              tags    [["first" nil "" "Łódź" "東京" "🌍"] (mapv str (range 401))]]
+        (stream/with-resources
+         (let [opens  (atom 0)
+               once   (single-use tags opens)
+               row    (fn [id] {:tags (if (= id index) once ["other"])})
+               input  (if mapped?
+                        (slicer/do-map-with source {:with (fn [{:keys [id]}] (row id))})
+                        (mapv row (range 201)))
+               _ (is (zero? @opens))
+               result (scratch-rows path task input)]
+           (is (= tags (:tags (nth result index))) [mapped? index])
+           (is (= 1 @opens) [mapped? index]))))
+      (finally (delete-store! path)))))
+
+
+(deftest inferred-string-lists-reject-late-non-strings
+  (let [path    (temporary-store-path)
+        task    {:name :lists :keep-state true}
+        tags    (fn [id] (if (= id 200) [nil 42] ["ok" nil]))
+        rows    (mapv (fn [i] {:tags (tags i)}) (range 201))
+        columns {:version 1 :fields [{:key :id :name "id" :type :int64}]}
+        source  (with-meta [(ds/->dataset {:id (range 200)}) (ds/->dataset {:id [200]})]
+                           (stream/schema-meta {} columns))]
+    (try
+      (stream/with-resources
+       (doseq [input [rows (slicer/do-map-with source {:with (fn [{:keys [id]}] {:tags (tags id)})})]]
+         (is (= {:path [:tags 1] :reason :mixed-values}
+                (try (scratch-rows path task input)
+                     :published
+                     (catch clojure.lang.ExceptionInfo e (select-keys (ex-data e) [:path :reason]))))))
+       (is (= [:tags 200]
+              (try (scratch-rows path task [{:tags (conj (vec (repeat 200 "a")) 42)}])
+                   :published
+                   (catch clojure.lang.ExceptionInfo e (:path (ex-data e))))))
+       (let [typed  (with-meta [(ds/->dataset (subvec rows 0 200)) (ds/->dataset [{:tags ["last"]}])]
+                               (stream/schema-meta {} (arrow/infer-schema! rows)))
+             mapped (slicer/do-map-with typed {:with #(if (= ["last"] (:tags %)) {:tags [42]} {})})]
+         (is (= [:tags 0]
+                (try (scratch-rows path task mapped)
+                     :published
+                     (catch clojure.lang.ExceptionInfo e (:path (ex-data e)))))))
+       (let [explicit (assoc task :arrow-columns (arrow/infer-schema! rows))]
+         (is (= [nil "42"] (:tags (last (scratch-rows path explicit rows)))))))
+      (finally (delete-store! path)))))
+
+
+(deftest scratch-rejects-loss-after-inference
+  (let [path        (temporary-store-path)
+        task        {:name :late :keep-state true}
+        override    (assoc task :arrow-columns {:version 1 :fields [{:key :id :name "id" :type :int64}]})
+        make-writer arrow/make-writer
+        files       (atom [])]
+    (try
+      (with-redefs [arrow/make-writer (fn [file columns]
+                                        (swap! files conj (if (instance? Path file) (.toFile ^Path file) file))
+                                        (make-writer file columns))]
+        (doseq [[change expected] [[{:late 42} {:path [:late] :reason :unexpected-field}]
+                                   [{:text 1} {:path [:text] :reason :mixed-values}]]]
+          (let [row (fn [i] (cond-> {:id i :text "a"} (= 200 i) (merge change)))]
+            (doseq [input [(map row (range 201))
+                           (with-meta (iteration (fn [i] (when (< i 201) i)) :initk 0 :kf inc :vf row) {:iteration true})
+                           (slicer/do-map-with [(ds/->dataset {:id (range 200)}) (ds/->dataset {:id [200]})]
+                                               {:with (fn [r] (row (:id r)))})]]
+              (stream/with-resources
+               (is (= expected
+                      (try (scratch-rows path task input)
+                           :published
+                           (catch clojure.lang.ExceptionInfo e (select-keys (ex-data e) [:path :reason])))))
+               (is (not-any? #(.exists ^File %) @files))))
+            (is (= {:id 200} (last (scratch-rows path override (map row (range 201))))))))
+        (with-redefs [stream/byte-target 1]
+          (is (= :unexpected-field
+                 (try (scratch-rows path task [{:id 1} {:id 2 :late 42}])
+                      :published
+                      (catch clojure.lang.ExceptionInfo e (:reason (ex-data e))))))))
+      (finally (delete-store! path)))))
+
+
+(deftest standalone-result-validates-inferred-fields
+  (let [rows (conj (vec (repeat 200 {:id 1})) {:id 2 :late 42})]
+    (doseq [input [rows [(subvec rows 0 200) (subvec rows 200)]]]
+      (is (= :unexpected-field
+             (try (let [result (collet/handle-task-result :late input {:keep-result true :use-arrow true})]
+                    (.delete ^File (.-file ^collet.runtime.ArrowTaskResult result))
+                    :published)
+                  (catch clojure.lang.ExceptionInfo e (:reason (ex-data e)))))))))

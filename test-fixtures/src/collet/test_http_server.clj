@@ -178,6 +178,8 @@
           "/status/503" {:status  503
                          :headers {"Content-Type" "application/json"}
                          :body    (charred/write-json-str {:error {:message "unavailable"}})}
+          "/status/503-text" {:status 503 :headers {"Content-Type" "text/plain"} :body "unavailable"}
+          "/status/redirect" {:status 302 :headers {"Location" "/status/204"} :body ""}
           {:status 404 :headers {"Content-Type" "text/plain"} :body "not found"}))))
 
 

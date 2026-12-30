@@ -65,6 +65,12 @@
                       :messages        [{:role :user :content "x"}]
                       :response-format {:type :json-schema :schema {:$recursiveRef "https://example.test/remote-schema"}}}]]
         (is (some? (error #(llm/request (merge base extra))))))
+      (testing "Collet rejects fields that belong to another operation"
+        (let [options (assoc base
+                        :operation :embed
+                        :input "x"
+                        :temperature 0.3)]
+          (is (= :llm/invalid-request (:code (ex-data (error #(llm/request options))))))))
       (is (zero? @calls)))))
 
 
@@ -99,6 +105,17 @@
       (is (str/ends-with? (:url req) suffix))
       (if (= :audio expected) (is (= [1 2 3] (vec (get-in result [:data :bytes])))) (is (= expected (:data result))))
       (when (= :transcribe (:operation options)) (is (= #{"model" "file"} (set (map :name (:multipart req)))))))))
+
+
+(deftest embedding-metadata-uses-the-collet-envelope
+  (let [response         {:model "reported-model"
+                          :data  [{:index 0 :embedding [0.1 0.2]}]
+                          :usage {:prompt_tokens 2 :total_tokens 2}}
+        {:keys [result]} (wire {:operation :embed :input "x" :raw? true} response)]
+    (is (= "reported-model" (:model result)))
+    (is (= 2 (get-in result [:usage :input-tokens])))
+    (is (= :unknown (get-in result [:cost :usd])))
+    (is (= response (:raw result)))))
 
 
 (deftest decisions-preserve-typed-answers-and-translate-assets
@@ -153,7 +170,8 @@
     (let [permissive (assoc-in options [:response-format :schema] {})]
       (is (= :llm/invalid-structured-output
              (:code (ex-data (error #(wire permissive (chat-response " ")))))))
-      (is (nil? (get-in (wire permissive (chat-response "null")) [:result :data]))))))
+      (is (nil? (get-in (wire permissive (chat-response "null")) [:result :data])))
+      (is (false? (get-in (wire permissive (chat-response "false")) [:result :data]))))))
 
 
 (deftest tools-are-returned-without-execution

@@ -3,6 +3,7 @@
    [collet.action :as action]
    [collet.actions.common :as common]
    [collet.arrow :as collet.arrow]
+   [collet.schema :as schema]
    [collet.stream :as stream]
    [collet.utils :as utils]
    [tech.v3.dataset :as ds]))
@@ -18,42 +19,80 @@
   [:map [:current :any] [:idx :int] [:next :boolean]])
 
 
+(defn- row-state [state rows columns physical?]
+  (let [decode (collet.arrow/input-decoder (schema/complete columns) physical?)]
+    (with-meta state
+               (cond-> (stream/schema-meta {::remaining rows} columns)
+                 decode (assoc ::decode decode)))))
+
+
+(defn- batch-state [input]
+  ;; The cursor outlives this call. Its close hook travels only with the
+  ;; private continuation, never in the action's visible result.
+  (let [cursor (stream/open-cursor input)]
+    (try
+      (let [{:keys [columns physical? batches rows-count]} (stream/discover-batches cursor)
+            ;; Mapped batches can replace different columns. Snapshot the
+            ;; current batch's hints before lookahead crosses its boundary.
+            hints (when (::schema/mapped? columns) (volatile! columns))
+            rows  (if hints
+                    (stream/rows batches #(do (vreset! hints (stream/schema %)) (ds/rows %)))
+                    (stream/rows batches))]
+        (cond-> (vary-meta (row-state (cond-> {} rows-count (assoc :rows-count rows-count)) rows columns physical?)
+                           assoc
+                           :collet/close
+                           #(stream/close! cursor))
+          hints (vary-meta assoc ::hints hints)))
+      (catch Throwable t (stream/close-and-rethrow! cursor t)))))
+
+
 (defn- initial-state [input cat?]
-  (if (utils/ds-seq? input)
-    (let [batches (seq input)
-          schema  (or (:arrow-columns (meta input)) (-> batches first meta :collet.arrow/external-schema))]
-      (with-meta
-        (cond-> {:remaining (stream/rows batches) :arrow-columns (:arrow-columns (meta input))}
-          (:rows-count (meta input)) (assoc :rows-count (:rows-count (meta input))))
-        {:collet.mapper/schema schema}))
-    (let [dataset (if (and (sequential? input) (not (counted? input)))
-                    (if cat? (sequence cat input) input)
-                    (try (utils/make-dataset input {:cat? cat?}) (catch Exception _ input)))]
-      (cond-> {:remaining (if (ds/dataset? dataset) (ds/rows dataset) dataset)}
-        (or (ds/dataset? dataset) (counted? dataset))
-        (assoc :dataset
-          dataset :rows-count
-          (if (ds/dataset? dataset) (ds/row-count dataset) (count dataset)))))))
+  (let [input (stream/writer-input input 2)]
+    (if (utils/ds-seq? input)
+      (batch-state input)
+      (let [data (if (and (sequential? input) (not (counted? input)))
+                   (if cat? (sequence cat input) input)
+                   (try (utils/make-dataset input {:cat? cat?}) (catch Exception _ input)))]
+        (if (ds/dataset? data)
+          (row-state {:dataset data :rows-count (ds/row-count data)}
+                     (ds/rows data)
+                     (stream/schema data)
+                     (stream/physical? data))
+          (with-meta (if (counted? data) {:dataset data :rows-count (count data)} {})
+                     (cond-> {::remaining data}
+                       (stream/managed? input) (assoc :collet/close (:collet/close (meta input))))))))))
 
 
 (defn map-sequence
   "Advance a row cursor. Only the next row is needed to decide whether to continue."
   {:malli/schema [:=> [:cat mapper-params-spec [:maybe mapper-state-spec]] mapper-state-spec]}
   [{:keys [cat?] input :sequence} prev-state]
-  (let [state (or prev-state (initial-state input cat?))
-        rows  (seq (if prev-state (::remaining (meta state)) (:remaining state)))
-        tail  (next rows)
-        item  (first rows)]
-    ;; Keep the cursor out of action observations and result serialization.
-    (with-meta
-      (assoc (dissoc state :remaining)
-        :current (when rows
-                   (cond-> (if (map? item) (into {} item) item)
-                     (:arrow-columns state) (collet.arrow/prep-record (:arrow-columns state))))
-        :idx (inc (get state :idx -1))
-        :collet.mapper/empty? (nil? rows)
-        :next (boolean tail))
-      (assoc (meta state) ::remaining tail))))
+  (let [state (or prev-state (initial-state input cat?))]
+    (try
+      (when (.isInterrupted (Thread/currentThread))
+        (throw (InterruptedException. "Mapper traversal interrupted.")))
+      (let [{::keys [remaining decode hints] :as metadata} (meta state)
+            rows     (seq remaining)
+            item     (first rows)
+            ;; Lookahead can close a batch reader before the next action runs.
+            row      (if (map? item)
+                       (cond-> (into {} item) (:collet/close metadata) stream/detach-row)
+                       item)
+            current  (if (and rows decode) (decode row) row)
+            metadata (if (and hints (not (identical? @hints (stream/metadata-schema metadata))))
+                       (stream/schema-meta metadata @hints)
+                       metadata)
+            tail     (next rows)]
+        (with-meta
+          (assoc state
+            :current current
+            :idx (inc (get state :idx -1))
+            :collet.mapper/empty? (nil? rows)
+            :next (boolean tail))
+          (if tail
+            (assoc metadata ::remaining tail)
+            (stream/schema-meta {} (stream/metadata-schema metadata)))))
+      (catch Throwable t (stream/close-and-rethrow! state t)))))
 
 
 (action/defaction mapper

@@ -29,11 +29,13 @@
    [collet.arrow :as collet.arrow]
    [collet.durable :as durable]
    [collet.runtime :as runtime]
-   [collet.store :as store])
+   [collet.store :as store]
+   [collet.schema :as schema]
+   [collet.stream :as stream])
   (:import
    [java.io File]
    [java.util.regex Pattern]
-   [java.util.concurrent Callable Executors Future Semaphore]
+   [java.util.concurrent Callable ExecutorCompletionService ExecutorService Executors]
    [weavejester.dependency MapDependencyGraph]))
 
 
@@ -44,7 +46,9 @@
    [:inputs {:optional true}
     [:map-of :keyword :any]]
    [:store {:optional true}
-    [:fn #(satisfies? store/Store %)]]])
+    [:fn
+     #(and (satisfies? store/PipelineStore %)
+           (satisfies? store/RunStore %))]]])
 
 
 (defn ->context
@@ -87,25 +91,26 @@
   [{:keys [params selectors] :collet/keys [params-mode]} context eval-context]
   (when (some? params)
     (let [selectors-values (update-vals selectors #(collet.select/select % context))]
-      (letfn [(resolve-param [value evaluate?]
-                (cond
-                  (and evaluate?
-                       (list? value)
-                       (or (symbol? (first value)) (keyword? (first value))))
-                  (let [expanded (utils/eval-form eval-context value selectors-values)]
-                    (if (seq selectors-values) (resolve-param expanded false) expanded))
+      (letfn
+        [(resolve-param [value evaluate?]
+           (cond
+             (and evaluate?
+                  (list? value)
+                  (or (symbol? (first value)) (keyword? (first value))))
+             (let [expanded (utils/eval-form eval-context value selectors-values)]
+               (if (seq selectors-values) (resolve-param expanded false) expanded))
 
-                  (symbol? value) (get selectors-values value value)
+             (symbol? value) (get selectors-values value value)
 
-                  (or (ds/dataset? value) (:ds-seq (meta value)) (:collet/close (meta value))) value
+             (or (ds/dataset? value) (stream/batch-source? value) (stream/managed? value)) value
 
-                  (and (seq? value) (not (list? value)))
-                  ;; Preserve selected streams by identity. A newly generated sequence may contain placeholders.
-                  (if (some #(identical? value %) (vals selectors-values))
-                    value
-                    (map #(resolve-param % evaluate?) value))
+             (and (seq? value) (not (list? value)))
+             ;; Preserve selected streams by identity. A newly generated sequence may contain placeholders.
+             (if (some #(identical? value %) (vals selectors-values))
+               value
+               (map #(resolve-param % evaluate?) value))
 
-                  :else (walk/walk #(resolve-param % evaluate?) identity value)))]
+             :else (walk/walk #(resolve-param % evaluate?) identity value)))]
         (resolve-param params (not= :data params-mode))))))
 
 
@@ -155,40 +160,40 @@
                     (collet.conds/compile-conditions (:when action)))]
     (fn [context]
       (ml/with-context {:action name :type type :invocation-id (random-uuid)}
-        ;; An exception may carry the request, credentials or a live stream. Record
-        ;; only its outcome in μ/log and rethrow it on the caller's thread.
-        (let [resolved (volatile! nil)
-              outcome  (ml/trace :collet/executing-action
-                         {:capture (fn [value]
-                                     (cond (instance? Throwable value) {:mulog/outcome :error}
-                                           (nil? (second value)) {:collet/skipped? true}))}
-                         (ml/log :collet/action-start)
-                         (try
-                           (if (or (nil? condition) (condition context))
-                             (let [params       (when-not (= type :switch) (compile-action-params action context eval-context))
-                                   _            (vreset! resolved params)
-                                   next-context (invoke-action action f context params)
-                                   value        (if (= type :switch)
-                                                  (:state next-context)
-                                                  (get-in next-context [:state name]))
-                                   trace        (select-keys (ml/local-context) [:pipeline :version :run-id :task-id :task :action :type :invocation-id])
-                                   trace'       (cond-> (assoc trace
-                                                          :collet/event :action-result
-                                                          :result value)
-                                                  (not= type :switch)
-                                                  (assoc :params (when-not (:collet/sensitive? action) params)))]
-                               [next-context trace'])
+                       ;; An exception may carry the request, credentials or a live stream. Record
+                       ;; only its outcome in μ/log and rethrow it on the caller's thread.
+                       (let [resolved (volatile! nil)
+                             outcome  (ml/trace :collet/executing-action
+                                        {:capture (fn [value]
+                                                    (cond (instance? Throwable value) {:mulog/outcome :error}
+                                                          (nil? (second value)) {:collet/skipped? true}))}
+                                        (ml/log :collet/action-start)
+                                        (try
+                                          (if (or (nil? condition) (condition context))
+                                            (let [params       (when-not (= type :switch) (compile-action-params action context eval-context))
+                                                  _ (vreset! resolved params)
+                                                  next-context (invoke-action action f context params)
+                                                  value        (if (= type :switch)
+                                                                 (:state next-context)
+                                                                 (get-in next-context [:state name]))
+                                                  trace        (select-keys (ml/local-context) [:pipeline :version :run-id :task-id :task :action :type :invocation-id])
+                                                  trace'       (cond-> (assoc trace
+                                                                         :collet/event :action-result
+                                                                         :result value)
+                                                                 (not= type :switch)
+                                                                 (assoc :params (when-not (:collet/sensitive? action) params)))]
+                                              [next-context trace'])
 
-                             (let [next-context (if (:keep-state action)
-                                                  context
-                                                  (assoc-in context [:state name] nil))]
-                               (ml/log :collet/action-skipped)
-                               [next-context nil]))
-                           (catch Throwable error error)))]
-          (cond
-            (instance? Exception outcome) (throw (action-failure action @resolved outcome))
-            (instance? Throwable outcome) (throw outcome)
-            :else outcome))))))
+                                            (let [next-context (if (:keep-state action)
+                                                                 context
+                                                                 (assoc-in context [:state name] nil))]
+                                              (ml/log :collet/action-skipped)
+                                              [next-context nil]))
+                                          (catch Throwable error error)))]
+                         (cond
+                           (instance? Exception outcome) (throw (action-failure action @resolved outcome))
+                           (instance? Throwable outcome) (throw outcome)
+                           :else outcome))))))
 
 
 (declare compile-action)
@@ -274,7 +279,7 @@
       [:backoff-ms {:optional true} retry-backoff-spec]]]
     [:skip-on-error {:optional true} :boolean]
     [:keep-state {:optional true} :boolean]
-    [:arrow-columns {:optional true} [:or map? vector?]]
+    [:arrow-columns {:optional true} map?]
     [:state-format {:optional true} [:enum :latest :flatten]]
     [:setup {:optional true}
      [:vector action-spec]]
@@ -300,7 +305,7 @@
          [:end :int]
          [:start {:optional true} :int]
          [:step {:optional true} :int]]]
-       [:threads {:optional true} :int]]
+       [:threads {:optional true} [:int {:min 1}]]]
       [:fn
        {:error/message
         "either :items or :range should be specified but not both"}
@@ -466,17 +471,17 @@
 
 
 (defrecord Task
-  [name                       ;; task name
-   spec                       ;; full task spec (after processing)
-   inputs                     ;; set of task-ids that must be completed first
-   skip-on-error              ;; whether to skip the task if a dependency fails
-   keep-state                 ;; whether to keep the result in the context
-   state-format               ;; one of :latest, :flatten. default (if not set) is left
+  [name          ;; task name
+   spec          ;; full task spec (after processing)
+   inputs        ;; set of task-ids that must be completed first
+   skip-on-error ;; whether to skip the task if a dependency fails
+   keep-state    ;; whether to keep the result in the context
+   state-format  ;; one of :latest, :flatten. default (if not set) is left
    ;; as is
-   task-fn                    ;; (fn []) actual work to do
-   status                     ;; one of :waiting, :running, :completed, :failed,
+   task-fn       ;; (fn []) actual work to do
+   status        ;; one of :waiting, :running, :completed, :failed,
    ;; :skipped, :interrupted
-   result                     ;; the result of (run-fn) here
+   result        ;; the result of (run-fn) here
    error])
 
 
@@ -501,16 +506,71 @@
         schema (when mapper (volatile! nil))
         trace  (ml/local-context)
         emit?  (fn [ctx]
-                 ;; The first step also runs for an empty source.
-                 (when (and schema (nil? @schema))
-                   (vreset! schema (-> ctx :state (get mapper) meta :collet.mapper/schema)))
+                 ;; The first step also runs for an empty source. Only
+                 ;; mapped hints can change at subsequent batch boundaries.
+                 (when (and schema (nil? (schema/complete @schema)))
+                   (vreset! schema (stream/schema (get-in ctx [:state mapper]))))
                  (not (:collet.mapper/empty? ctx)))]
     (-> (iteration (fn [ctx] (ml/with-context trace (step ctx)))
                    :initk context
                    :somef emit?
                    :vf extract-data
                    :kf next-iteration)
-        (with-meta {:iteration true :collet.mapper/schema schema}))))
+        (with-meta (stream/schema-meta {:iteration true} schema)))))
+
+
+(defn- worker-pool ^ExecutorService [threads]
+  (Executors/newFixedThreadPool threads (.factory (Thread/ofVirtual))))
+
+
+(defn- parallel-results [items threads run-item]
+  (let [resources stream/*resources*
+        trace     (ml/local-context)
+        executor  (worker-pool threads)
+        completed (ExecutorCompletionService. executor)
+        collect   (fn [results]
+                    (let [[index value] (.get (.take completed))]
+                      (assoc! results index value)))
+        submit    (fn [results item]
+                    (let [index (count results)]
+                      (.submit completed
+                               ^Callable
+                               (fn []
+                                 (binding [stream/*resources* resources]
+                                   [index (ml/with-context trace (run-item item))])))
+                      ;; Drain whichever branch finishes first before pulling
+                      ;; another input. Only the ordered output grows with n.
+                      (let [results (conj! results nil)]
+                        (if (>= (count results) threads) (collect results) results))))]
+    (try
+      (let [results (reduce submit (transient []) items)]
+        (loop [results results
+               pending (min (count results) (dec threads))]
+          (if (pos? pending)
+            (recur (collect results) (dec pending))
+            (persistent! results))))
+      (catch InterruptedException error
+        (.shutdownNow executor)
+        (throw error))
+      (finally
+       (.close executor)
+       ;; close restores interrupts received while waiting for branches.
+       (when (Thread/interrupted)
+         (throw (InterruptedException. "Parallel task was interrupted.")))))))
+
+
+(defn- parallel-input [items threads run-item]
+  (let [items (stream/writer-input items)]
+    (if (or (ds/dataset? items) (utils/ds-seq? items))
+      (stream/with-cursor [cursor items]
+        (let [{:keys [columns physical? batches]} (stream/discover-batches cursor)
+              decode (collet.arrow/input-decoder columns physical?)]
+          (parallel-results (eduction (mapcat ds/rows) batches)
+                            threads
+                            (if decode (comp run-item decode) run-item))))
+      (if (stream/managed? items)
+        (stream/call-with-close items #(parallel-results % threads run-item))
+        (parallel-results items threads run-item)))))
 
 
 (defn executable-task
@@ -526,8 +586,7 @@
 
         extract-data (extract-data-fn eval-context task)
 
-        task-exec-fn
-                     (fn execute-task [ctx]
+        task-exec-fn (fn execute-task [ctx]
                        (try
                          (if (some? retry)
                            (dh/with-retry {:retry-on    Exception
@@ -539,61 +598,31 @@
                                                           (when-let [on-retry (:collet/on-retry ctx)]
                                                             (on-retry))
                                                           (ml/log :collet/retrying-task :task name))}
-                             (execute-actions task-actions ctx))
+                                          (execute-actions task-actions ctx))
                            ;; execute without retry
                            (execute-actions task-actions ctx))
                          (catch Exception e
                            (throw
                             (ex-info "Task failed" (merge (ex-data e) {:task name}) e)))))
 
-        task-fn
-                     (cond
+        task-fn      (cond
                        (some? parallel)
                        (fn [context]
                          ;; run actions to set up the task
-                         (let [context'  (cond->> context
-                                           (seq setup-actions) (execute-actions setup-actions))
-                               items     (if (some? (:range parallel))
-                                           (let [{:keys [start end step]
-                                                  :or   {start 0 step 1}} (:range parallel)]
-                                             (range start end step))
-                                           (collet.select/select (:items parallel) context'))
-                               trace     (ml/local-context)
-                               executor  (Executors/newVirtualThreadPerTaskExecutor)
-                               semaphore (Semaphore. (or (:threads parallel) 10))
-
-                               submit-task
-                                         (fn [arrow-columns item]
-                                           (.submit executor
-                                                    ^Callable
-                                                    (fn []
-                                                      (.acquire semaphore)
-                                                      (try
-                                                        (let [item (if (some? arrow-columns)
-                                                                     (collet.arrow/prep-record item arrow-columns)
-                                                                     item)]
-                                                          (ml/with-context trace
-                                                            (-> context'
-                                                                (assoc-in [:state :$parallel/item] item)
-                                                                (task-exec-fn)
-                                                                (extract-data))))
-                                                        (finally
-                                                          (.release semaphore))))))
-
-                               [items' arrow-columns] (cond
-                                                        (ds/dataset? items) [(ds/rows items) nil]
-                                                        (utils/ds-seq? items) [(mapcat ds/rows items)
-                                                                               (-> items meta :arrow-columns)]
-                                                        :otherwise [items nil])
-                               futures   (doall (map (partial submit-task arrow-columns)
-                                                     items'))]
-                           (try
-                             ;; Collect results in original order by dereferencing futures
-                             (mapv (fn [^Future future]
-                                     (.get future))
-                                   futures)
-                             (finally
-                               (.shutdown executor)))))
+                         (let [context' (cond->> context
+                                          (seq setup-actions) (execute-actions setup-actions))
+                               items    (if (some? (:range parallel))
+                                          (let [{:keys [start end step]
+                                                 :or   {start 0 step 1}} (:range parallel)]
+                                            (range start end step))
+                                          (collet.select/select (:items parallel) context'))]
+                           (parallel-input items
+                                           (or (:threads parallel) 10)
+                                           (fn [item]
+                                             (-> context'
+                                                 (assoc-in [:state :$parallel/item] item)
+                                                 (task-exec-fn)
+                                                 (extract-data))))))
 
                        (some? iterator)
                        (let [next-iteration (next-fn iterator)]
@@ -790,7 +819,7 @@
             (cond (= type :enrich) [(:action action)]
                   (= type :switch) (mapcat extract-actions-types (or (get-in action [:params :case]) (:case action)))
                   :else [type]))
-          (concat setup (flatten actions))))
+   (concat setup (flatten actions))))
 
 
 (def tasks->actions-namespaces-xf
@@ -874,7 +903,7 @@
   (when (contains? action :fn)
     (validate-code-value! (conj path :fn) (:fn action)))
   (when (= :switch (:type action))
-    (doseq [[case-index switch-case] (map-indexed vector (:case action))
+    (doseq [[case-index switch-case]     (map-indexed vector (:case action))
             [action-index nested-action] (map-indexed vector (:actions switch-case))]
       (validate-action-code!
        (conj path :case case-index :actions action-index)
@@ -931,13 +960,13 @@
   (let [tasks    (mapv prepare-task-plan tasks)
         pipeline (-> pipeline
                      (utils/assoc-some
-                       :version (:version pipeline)
-                       :use-arrow (get pipeline :use-arrow true)
-                       :max-parallelism (get pipeline :max-parallelism 10)
-                       :tasks tasks)
+                      :version (:version pipeline)
+                      :use-arrow (get pipeline :use-arrow true)
+                      :max-parallelism (get pipeline :max-parallelism 10)
+                      :tasks tasks)
                      (durable-value))]
-    (doseq [[task-index task] (map-indexed vector (:tasks pipeline))
-            section [:setup :actions]
+    (doseq [[task-index task]     (map-indexed vector (:tasks pipeline))
+            section               [:setup :actions]
             [action-index action] (map-indexed vector (get task section))]
       (validate-action-code! [:tasks task-index section action-index] action))
     (doseq [[task-index task] (map-indexed vector (:tasks pipeline))]
@@ -953,15 +982,6 @@
 
 
 (def ->ArrowTaskResult runtime/->ArrowTaskResult)
-
-
-(def ->Context runtime/->Context)
-
-
-(def map->Context runtime/map->Context)
-
-
-(def ->Run runtime/->Run)
 
 
 (defn arrow-task-result?
@@ -1016,14 +1036,9 @@
   (runtime/read-output ctx output))
 
 
-(defn deref-run
-  [run]
-  (runtime/deref-run run))
-
-
 (defn- prep-runtime
   [pipeline resolve-coordinates?]
-  (let [pipeline (rehydrate-value pipeline)
+  (let [pipeline             (rehydrate-value pipeline)
         {:keys [tasks deps]} pipeline]
     (check-dependencies (cond-> deps (not resolve-coordinates?) (dissoc :coordinates)) tasks)
     (let [eval-context (utils/eval-ctx (:requires deps) (:imports deps))

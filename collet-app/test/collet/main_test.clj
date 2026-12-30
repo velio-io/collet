@@ -11,7 +11,9 @@
    [collet.aws :as aws]
    [collet.core :as collet]
    [collet.main :as sut]
+   [collet.store :as store]
    [collet.test-containers :as containers]
+   [collet.test-fixtures :as tf]
    [collet.workbench.knowledge :as knowledge])
   (:import
    [java.nio.file FileVisitOption Files LinkOption Path]
@@ -189,6 +191,34 @@
         (let [path (string/replace namespace "." "/")]
           (is (nil? (.getJarEntry jar (str path ".clj"))) namespace)
           (is (nil? (.getJarEntry jar (str path "__init.class"))) namespace))))))
+
+
+(deftest ^:integration typed-handoff-across-packaged-restarts
+  (let [root (Files/createTempDirectory "collet-handoff-" (make-array FileAttribute 0))]
+    (try
+      (doseq [rows [[] [{:id 2} {:id 1}]]]
+        (let [{:keys [exit out err]}
+              (sh "java" "--add-opens=java.base/java.nio=ALL-UNNAMED"
+                  "--add-opens=java.base/sun.nio.ch=ALL-UNNAMED" "--enable-native-access=ALL-UNNAMED"
+                  "-jar" "target/collet.jar"
+                  "-s" (pr-str (tf/typed-pipeline rows))
+                  "-c" "{}"
+                  :env (assoc (into {} (System/getenv)) "COLLET_DATA_DIR" (str root)))]
+          (is (zero? exit) err)
+          (is (string/includes? out "Pipeline completed.") out)))
+      ;; The packaged context releases its active outputs on shutdown.
+      ;; The completed run and its record count survive the restart.
+      (let [ctx (collet/context {:data-dir root})
+            db  (:store ctx)]
+        (try
+          (let [runs  (store/list-runs db 10)
+                tasks (mapcat #(store/get-task-runs db (:run/id %)) runs)]
+            (is (= [:done :done] (mapv :run/status runs)))
+            (is (= [[:load :completed 2] [:load :completed 0]]
+                   (mapv (juxt :task/name :task/status :task/output-records) tasks)))
+            (is (every? #(nil? (store/get-task-output db (:task/id %))) tasks)))
+          (finally (collet/close ctx))))
+      (finally (delete-tree! root)))))
 
 
 (deftest ^:integration pipeline-execution-test

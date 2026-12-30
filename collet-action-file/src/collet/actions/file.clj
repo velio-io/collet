@@ -7,7 +7,8 @@
    [collet.action :as action]
    [collet.actions.http :as http]
    [collet.arrow :as collet.arrow]
-   [collet.artifact :as artifact]
+   [collet.parquet :as parquet]
+   [collet.schema :as schema]
    [collet.stream :as stream]
    [collet.utils :as utils]
    [ham-fisted.lazy-noncaching :as lznc]
@@ -17,20 +18,20 @@
    [tech.v3.libs.arrow :as arrow])
   (:import
    [charred JSONWriter]
-   [clojure.lang BigInt Ratio]
+   [clojure.lang BigInt ExceptionInfo Ratio]
    [java.io ByteArrayOutputStream File FilterInputStream
-            IOException InputStream InputStreamReader OutputStream PushbackReader StringReader Writer]
+    IOException InputStream InputStreamReader OutputStream PushbackReader StringReader Writer]
    [java.net URI URISyntaxException]
    [java.nio ByteBuffer ByteOrder]
    [java.nio.channels Channels FileChannel]
    [java.nio.file AtomicMoveNotSupportedException CopyOption FileAlreadyExistsException
-                  FileSystemException FileVisitOption FileVisitResult Files FileSystems
-                  LinkOption NoSuchFileException OpenOption Path PathMatcher SimpleFileVisitor StandardCopyOption]
+    FileSystemException FileVisitOption FileVisitResult Files FileSystems
+    LinkOption NoSuchFileException OpenOption Path PathMatcher SimpleFileVisitor StandardCopyOption]
    [java.nio.file.attribute BasicFileAttributes FileAttribute PosixFileAttributes PosixFileAttributeView]
    [java.security DigestInputStream MessageDigest]
    [java.sql Time Timestamp]
    [java.time Instant]
-   [java.util ArrayList Base64 Collection Date EnumSet HexFormat Iterator Locale PriorityQueue]
+   [java.util ArrayList Base64 Collection Date EnumSet HexFormat Locale PriorityQueue]
    [javax.imageio ImageIO ImageReader]
    [java.util.zip GZIPInputStream GZIPOutputStream ZipEntry ZipException ZipInputStream ZipOutputStream]
    [javax.imageio.stream MemoryCacheImageInputStream]))
@@ -107,15 +108,7 @@
 
 
 (defn- prepare-file-copy! [input prepare!]
-  (try
-    (prepare!)
-    (catch Throwable error
-      (when (instance? InputStream input)
-        (try (.close ^InputStream input)
-             (catch Throwable cleanup
-               (when-not (identical? error cleanup)
-                 (.addSuppressed error cleanup)))))
-      (throw error))))
+  (stream/on-failure #(when (instance? InputStream input) (.close ^InputStream input)) prepare!))
 
 
 (defn- posix-attributes ^PosixFileAttributes [^Path path]
@@ -309,11 +302,25 @@
           (emit! value))))))
 
 
+(defn- csv-header
+  "Use the short name of each column. Columns that would share it keep their namespace."
+  [columns]
+  (let [shared (frequencies (map ->string columns))]
+    (map (fn [column]
+           (let [short-name (->string column)]
+             (if (and (< 1 (long (shared short-name))) (qualified-ident? column))
+               (str (namespace column) "/" short-name)
+               short-name)))
+         columns)))
+
+
 (defn- csv-batches! [batches writer header?]
   (let [write-row!      (charred/write-csv-rf writer {:close-writer? false})
+        logical-batch   (collet.arrow/batch-reader (stream/reader-meta batches) {:text? true})
         [state columns] (reduce
                          (fn [[state columns column-set] dataset]
-                           (let [names      (vec (ds/column-names dataset))
+                           (let [dataset    (logical-batch dataset)
+                                 names      (vec (ds/column-names dataset))
                                  first?     (nil? columns)
                                  columns    (or columns names)
                                  column-set (or column-set (set names))
@@ -323,7 +330,7 @@
                                               :else (throw (ex-info "CSV batches must have matching columns."
                                                                     {:expected columns :actual names})))
                                  state      (if (and first? header?)
-                                              (write-row! state (map ->string columns))
+                                              (write-row! state (csv-header columns))
                                               state)
                                  rows       (lznc/map #(lznc/map ->string %) (ds-proto/rowvecs dataset nil))]
                              [(reduce write-row! state rows) columns column-set]))
@@ -332,31 +339,33 @@
         ;; Empty task results have a schema but no batches. Keep them empty for
         ;; condition checks and recover the header here without reopening the input.
         fields          (when (and header? (nil? columns))
-                          (some-> batches
-                                  meta
-                                  :arrow-columns
-                                  collet.arrow/normalize-schema
+                          (some-> (stream/schema batches)
+                                  schema/complete
                                   :fields))]
-    (write-row! (cond-> state (seq fields) (write-row! (map (comp ->string :key) fields))))))
+    (write-row! (cond-> state (seq fields) (write-row! (csv-header (map :key fields)))))))
 
 
 (defn dataset-seq->csv
   "Writes a sequence of datasets to a CSV file."
   [input file csv-header?]
-  (with-open [writer (io/writer file :encoding "UTF-8")]
-    (csv-batches! input writer csv-header?)))
+  (stream/with-cursor [cursor input]
+    (with-open [writer (io/writer file :encoding "UTF-8")]
+      (csv-batches! cursor writer csv-header?))))
+
+
+(defn- logical-batches [cursor options]
+  (map (collet.arrow/batch-reader (stream/reader-meta cursor) options) cursor))
 
 
 (defn- json-batches! [batches ^Writer writer]
   (with-open [^JSONWriter json ((charred/json-writer-fn {}) writer)]
-    (.writeArray json (.iterator ^Iterable (stream/rows batches)))))
+    (.writeArray json (.iterator ^Iterable (stream/rows (logical-batches batches {:text? true}))))))
 
 
 (defn- arrow-fields [dataset]
   (mapv (fn [column]
-          (let [{:keys [name datatype]} (meta column)]
-            [name datatype]))
-        (vals dataset)))
+          [(ds-proto/column-name column) (dtype/elemwise-datatype column)])
+        (.values ^java.util.Map dataset)))
 
 
 (defn- decimal-metadata [dataset column]
@@ -367,58 +376,125 @@
     metadata))
 
 
-(defn- prepare-arrow-batch [dataset fields]
-  (if (zero? (ds/row-count dataset))
-    ;; The Arrow encoder needs real buffers even for empty sliced columns.
-    (ds/new-dataset
-     (mapv (fn [[name datatype]]
-             (ds/new-column name (dtype/make-container :jvm-heap datatype 0)))
-           fields))
-    dataset))
+(defn- empty-arrow-batch [dataset]
+  ;; TMD needs real buffers even for empty sliced columns.
+  (ds/new-dataset
+   (mapv (fn [[name datatype]]
+           (ds/new-column name (dtype/make-container :jvm-heap datatype 0)))
+         (arrow-fields dataset))))
 
 
-(defn- checked-arrow-batches [^Iterator cursor fields decimals]
+(defn- check-native-columns [fields decimals dataset]
+  ;; TMD exposes its ordered column list directly. Avoid constructing
+  ;; map entries and full column metadata for each batch.
+  (let [columns (.values ^java.util.Map dataset)]
+    (when-not (and (= (count fields) (count columns))
+                   (loop [index 0]
+                     (if (= index (count fields))
+                       true
+                       (let [[name datatype] (nth fields index)
+                             column          (nth columns index)]
+                         (and (= name (ds-proto/column-name column))
+                              (= datatype (dtype/elemwise-datatype column))
+                              (recur (inc index)))))))
+      (throw (ex-info "Arrow batches must have matching column names, order and datatypes."
+                      {:expected fields :actual (arrow-fields dataset)}))))
+  (doseq [[column expected] decimals]
+    (let [actual (decimal-metadata dataset column)]
+      (when (or (not= (:scale expected) (:scale actual))
+                (> (:precision actual) (:precision expected))
+                (> (:bit-width actual) (:bit-width expected)))
+        (throw (ex-info "Decimal batches must fit the first batch's precision and scale."
+                        {:column column :expected expected :actual actual})))))
+  dataset)
+
+
+(defn- columnar-batches [cursor format]
+  ;; Validate native evidence as it arrives, even if discovery will
+  ;; skip this batch. Sparse mapped columns are resolved across the sample.
   (lazy-seq
-   (when (.hasNext cursor)
-     (let [dataset (.next cursor)
-           actual  (arrow-fields dataset)]
-       (when-not (= fields actual)
-         (throw (ex-info "Arrow batches must have matching column names, order and datatypes."
-                         {:expected fields :actual actual})))
-       (doseq [[column expected] decimals]
-         (let [actual (decimal-metadata dataset column)]
-           (when (or (not= (:scale expected) (:scale actual))
-                     (> (:precision actual) (:precision expected))
-                     (> (:bit-width actual) (:bit-width expected)))
-             (throw (ex-info "Decimal batches must fit the first batch's precision and scale."
-                             {:column column :expected expected :actual actual})))))
-       (cons (prepare-arrow-batch dataset fields)
-             (checked-arrow-batches cursor fields decimals))))))
+   (when-let [items (seq (drop-while #(and (empty? %) (nil? (stream/schema %))) cursor))]
+     (let [dataset (first items)]
+       (cond
+         (empty? dataset) (cons dataset (columnar-batches (rest items) format))
+         (and (= format :parquet) (::schema/mapped? (stream/schema dataset))) items
+         :else
+         (let [fields   (arrow-fields dataset)
+               decimals (into []
+                              (keep (fn [[column datatype]]
+                                      (when (= :decimal datatype)
+                                        [column (decimal-metadata dataset column)])))
+                              fields)]
+           (cons dataset
+                 (keep #(when (if (ds/dataset? %) (pos? (ds/column-count %)) (seq %))
+                          (check-native-columns fields decimals %))
+                       (rest items)))))))))
 
 
-(defn- arrow-batches! [batches path parquet?]
-  (let [cursor  (.iterator ^Iterable batches)
-        dataset (when (.hasNext cursor) (.next cursor))
-        schema  (when parquet?
-                  (or (-> batches meta :arrow-columns)
-                      (-> dataset meta :collet.arrow/external-schema)))]
-    (if schema
-      ;; TMD cannot infer logical types from empty, all-null or nested columns.
-      ;; Reuse the same cursor that supplied the schema.
-      (with-open [writer ^java.io.Closeable (collet.arrow/make-writer path schema)]
-        (when dataset (collet.arrow/write writer (ds/rows dataset)))
-        (while (.hasNext cursor)
-          (collet.arrow/write writer (ds/rows (.next cursor)))))
-      (let [datasets (when dataset
-                       (let [fields   (arrow-fields dataset)
-                             decimals (into []
-                                            (keep (fn [[column datatype]]
-                                                    (when (= :decimal datatype)
-                                                      [column (decimal-metadata dataset column)])))
-                                            fields)]
-                         (cons (prepare-arrow-batch dataset fields)
-                               (checked-arrow-batches cursor fields decimals))))]
-        (arrow/dataset-seq->stream! (str path) {:format :file} datasets)))))
+(defn- native-batches [batches]
+  ;; Return the sequence from its own frame. A local kept beside the write
+  ;; would pin every batch until the file is finished.
+  (loop [tail       (seq batches)
+         empty-head nil]
+    (if-let [head (first tail)]
+      (if (pos? (ds/row-count head))
+        (cons head (filter #(pos? (ds/row-count %)) (rest tail)))
+        (recur (next tail) (or empty-head head)))
+      (when empty-head [(empty-arrow-batch empty-head)]))))
+
+
+(defn- arrow-batches! [batches path]
+  ;; Empty IPC batches preceding data break TMD's concatenation. Emit a
+  ;; single empty, buffer-backed batch only when the whole input is empty.
+  (arrow/dataset-seq->stream! (str path) {:format :file} (native-batches batches)))
+
+
+(def ^:private tmd-arrow-types
+  "Column datatypes that the native TMD writer can describe."
+  #{:int8 :int16 :int32 :int64 :uint8 :uint16 :uint32 :uint64 :float32 :float64 :boolean :string :text :uuid
+    :decimal :instant :packed-instant :local-date :packed-local-date})
+
+
+(defn- needs-inference? [batch]
+  (and (ds/dataset? batch)
+       (pos? (ds/row-count batch))
+       (not-every? #(tmd-arrow-types (dtype/elemwise-datatype %)) (.values ^java.util.Map batch))))
+
+
+(defn- infer-columns [input tails]
+  (try
+    (collet.arrow/infer-batches input tails)
+    (catch ExceptionInfo e
+      (let [{:keys [path] :as data} (ex-data e)]
+        (throw (if (= :collet.error/arrow-schema-required (:collet.error/type data))
+                 (ex-info (str "Cannot choose an Arrow type for the values at " (pr-str path) ".") data e)
+                 e))))))
+
+
+(defn- ipc-input
+  "Describe the input for an IPC file. Without :columns the faster native writer is enough."
+  [cursor format tails]
+  (let [input  (collet.arrow/batch-input cursor nil (columnar-batches cursor format) tails)
+        needs? (needs-inference? (first (drop-while #(zero? (collet.arrow/get-batch-size %)) (:batches input))))]
+    (cond
+      (and needs? (nil? (:columns input))) (infer-columns input tails)
+      (and (= format :arrow) (not needs?)) (assoc input :columns nil)
+      :else input)))
+
+
+(defn- write-ipc! [cursor path format]
+  (stream/call-with-writer-samples
+   (fn [tails]
+     (let [{:keys [columns physical? batches]} (ipc-input cursor format tails)]
+       (if columns
+         ;; TMD cannot infer logical types from empty, all-null or nested columns.
+         (stream/call-with-close
+          (collet.arrow/make-writer path columns)
+          (fn [writer]
+            (let [metadata (if physical? (stream/declared-meta columns) (stream/schema-meta {} columns))]
+              ;; A loop in this closure retains the lazy head through the write.
+              (run! #(collet.arrow/write writer (if (stream/replacement-schema %) % (with-meta % metadata))) batches))))
+         (arrow-batches! batches path))))))
 
 
 (defn- with-codec-staging [^Path directory suffix f]
@@ -434,24 +510,25 @@
      (.getParent target)
      ".arrow"
      (fn [ipc]
-       (arrow-batches! batches ipc true)
-       (artifact/arrow-ipc->parquet! ipc target)))))
+       (write-ipc! batches ipc :parquet)
+       (parquet/arrow-ipc->parquet! ipc target)))))
 
 
-(defn- write-tabular! [batches path format csv-header? encoding]
-  (case format
-    :arrow (arrow-batches! batches path false)
-    :parquet (parquet-batches! batches path)
-    (with-open [writer (io/writer (str path) :encoding encoding)]
-      (case format
-        :csv (csv-batches! batches writer csv-header?)
-        :json (json-batches! batches writer)))))
+(defn- write-tabular! [input path format csv-header? encoding]
+  (stream/with-cursor [cursor input]
+    (case format
+      :arrow (write-ipc! cursor path :arrow)
+      :parquet (parquet-batches! cursor path)
+      (with-open [writer (io/writer (str path) :encoding encoding)]
+        (case format
+          :csv (csv-batches! cursor writer csv-header?)
+          :json (json-batches! cursor writer))))))
 
 
 (defn write-dataset
   "Writes the dataset to a file."
   [dataset file format csv-header?]
-  (write-tabular! [dataset] file format csv-header? "UTF-8"))
+  (write-tabular! dataset file format csv-header? "UTF-8"))
 
 
 (defn is-uri?
@@ -545,13 +622,16 @@
 (action/defaction
   write-into-file
   "Write input to a local file and return its filename and path."
-  {:malli/schema      [:=> [:cat file-params-spec]
-                       [:map [:file-name :string] [:path :string]]]
-   ::action/type      ::sink
-   ::action/catalogue (assoc {:effects "filesystem write, plus network read for HTTP(S) inputs"
-                              :notes   "Supports CSV, JSON, Arrow IPC, ZSTD Parquet, text, bytes, EDN, local paths, input streams and HTTP(S) downloads. Use :format :text for literal text. Omit :format for a byte-for-byte copy from a path, stream, or URL. UTF-8 is the default text encoding. A successful write replaces the destination after closing the staged output. Input streams are closed."
-                              :example {:name :write :params {:input [{:total 10}] :file-name "totals.json" :format :json}}}
-                        :params-schema (assoc-in file-params-spec [1 1] sink-input-schema))}
+  {:malli/schema [:=> [:cat file-params-spec]
+                  [:map [:file-name :string] [:path :string]]]
+   ::action/type ::sink
+   ::action/catalogue
+   (assoc
+     {:effects "filesystem write, plus network read for HTTP(S) inputs"
+      :notes
+      "Supports CSV, JSON, Arrow IPC, ZSTD Parquet, text, bytes, EDN, local paths, input streams and HTTP(S) downloads. Use :format :text for literal text. Omit :format for a byte-for-byte copy from a path, stream, or URL. UTF-8 is the default text encoding. A successful write replaces the destination after closing the staged output. Input streams are closed."
+      :example {:name :write :params {:input [{:total 10}] :file-name "totals.json" :format :json}}}
+     :params-schema (assoc-in file-params-spec [1 1] sink-input-schema))}
   [{:keys [input format file-name folder csv-header? cat? request-options encoding]
     :or   {encoding "UTF-8"}}]
   (let [file   (if folder (io/file folder file-name) (io/file file-name))
@@ -568,14 +648,16 @@
           (publish-sink-file! target input #(Files/write ^Path % ^bytes input ^OpenOption/1 (make-array OpenOption 0))))
 
       (= format :edn)
-      (let [batches (cond (ds/dataset? input) [input]
-                          (utils/ds-seq? input) input)]
+      (let [value (stream/writer-input input)]
         (publish-sink-file!
          target
          input
          (fn [staging]
            (with-open [writer (io/writer (str staging) :encoding encoding)]
-             (write-edn! writer (or batches input) (some? batches))))))
+             (if (or (ds/dataset? value) (utils/ds-seq? value))
+               (stream/with-cursor [cursor value]
+                 (write-edn! writer (logical-batches cursor nil) true))
+               (write-edn! writer value false))))))
 
       (or (local-source? input) (instance? InputStream input))
       (when-not (and (local-source? input)
@@ -588,13 +670,17 @@
       (do (when-not (#{:csv :json :arrow :parquet} format)
             (throw (ex-info "Tabular input requires :format :csv, :json, :arrow, or :parquet." {:format format})))
           (when-not (or (ds/dataset? input)
-                        (utils/ds-seq? input)
+                        (stream/batch-source? input)
                         (and (map? input) (not (record? input)))
                         (sequential? input))
             (throw (ex-info "Expected records or datasets." {:format format})))
-          (let [data    (utils/make-dataset input {:cat? cat?})
-                batches (if (ds/dataset? data) [data] data)]
-            (publish-sink-file! target input #(write-tabular! batches % format csv-header? encoding)))))
+          (let [{:keys [shape data]} (stream/classify-input input)
+                columns              (when (= :rows shape) (schema/complete (stream/schema data)))
+                data                 (utils/make-dataset data {:cat? cat?})
+                ;; Keep the faster native writer for columns it can describe.
+                data                 (cond-> data
+                                       (and columns (needs-inference? data)) (vary-meta stream/schema-meta columns))]
+            (publish-sink-file! target input #(write-tabular! data % format csv-header? encoding)))))
     {:file-name file-name
      :path      (str target)}))
 
@@ -624,7 +710,7 @@
    (fn [path]
      (with-open [output (Files/newOutputStream path (make-array OpenOption 0))]
        (.transferTo input output))
-     (artifact/read-parquet-dataset path key-fn))))
+     (parquet/read-dataset path key-fn))))
 
 
 (defn- direct-parquet-path [source {:keys [as max-bytes] :as options}]
@@ -638,13 +724,13 @@
 
 (defn parquet-batch-size
   "Resolve the row cap for a file or S3 batch read before transferring data."
-  [{:keys [batch-size] :or {batch-size artifact/default-parquet-batch-size}}]
-  (artifact/check-parquet-batch-size! batch-size)
+  [{:keys [batch-size] :or {batch-size parquet/default-batch-size}}]
+  (parquet/check-batch-size! batch-size)
   batch-size)
 
 
 (defn- parquet-batches [path key-fn batch-size dispose]
-  (stream/managed-view #(artifact/open-parquet-batches path key-fn batch-size) {} dispose))
+  (stream/managed-view #(parquet/open-batches path key-fn batch-size) {} dispose))
 
 
 (defn- staged-parquet-batches [^InputStream input {:keys [max-bytes keywordize] :or {keywordize true} :as options}]
@@ -656,13 +742,9 @@
               (throw (ex-info ":as :batches requires Parquet input." {:format (content-format options)})))
             [(parquet-batch-size options) (Files/createTempFile "collet-parquet-" ".parquet" no-attributes)]))
         dispose #(Files/deleteIfExists path)]
-    (try
-      (with-open [source input]
-        (write-stream! source path max-bytes))
-      (parquet-batches path (if keywordize keyword identity) batch-size dispose)
-      (catch Throwable error
-        (dispose)
-        (throw error)))))
+    (stream/on-failure dispose
+                       #(stream/call-with-close input (fn [source] (write-stream! source path max-bytes))))
+    (parquet-batches path (if keywordize keyword identity) batch-size dispose)))
 
 
 (defn read-content
@@ -748,7 +830,7 @@
           (let [key-fn (if (get options :keywordize true) keyword identity)]
             (if (= :batches (:as options))
               (parquet-batches parquet-path key-fn (parquet-batch-size options) nil)
-              (artifact/read-parquet-dataset parquet-path key-fn)))
+              (parquet/read-dataset parquet-path key-fn)))
           (read-content (open-local source) options)))
 
       (or (bytes? source) (instance? InputStream source))

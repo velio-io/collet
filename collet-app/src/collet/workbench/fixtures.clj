@@ -272,9 +272,10 @@
     (fail! 400 "fixture-approval-required" "Add :task-return to :allow to execute the task return function.")))
 
 
-(defn- row-check! [checks fixture task value]
-  (when-let [expected (get-in fixture [:expect :rows task])]
-    (swap! checks assoc task (fixture-io/rows-match? value expected))))
+(defn- checked-preview [checks fixture task value]
+  (data/preview value
+                (when-let [expected (get-in fixture [:expect :rows task])]
+                  (fn [rows] (swap! checks assoc task (fixture-io/rows-match? rows expected))))))
 
 
 (defn- execute-case [app spec {:keys [config inputs state bindings allow mocks] :as fixture}
@@ -323,8 +324,7 @@
                                                                                           handles
                                                                                           {:name (:name task) :spec prepared :state-format (:state-format prepared)}
                                                                                           ((:task-fn (execution/task eval-context prepared prepare sample!)) context))]
-                                              (row-check! checks fixture (:name task) value)
-                                              (assoc (data/preview value) :representation representation))
+                                              (assoc (checked-preview checks fixture (:name task) value) :representation representation))
                                             (let [actions  (:actions prepared)
                                                   selected (or (get actions index)
                                                                (fail! 400 "invalid-fixture-action" "Fixture action index is out of range."))
@@ -333,8 +333,7 @@
                                                              (concat (:setup prepared) (take (inc index) actions)))
                                                   output   (collet/execute-actions (execution/steps eval-context steps prepare sample!) context)
                                                   value    (get-in output [:state (:name selected)])]
-                                              (row-check! checks fixture (:name task) value)
-                                              (data/preview value))))]
+                                              (checked-preview checks fixture (:name task) value))))]
         {:status "completed" :result {:status :completed :preview result :actions @action-preview}})
       (finally (doseq [handle (reverse @handles)] (runtime/close-scratch-output! handle))))))
 
@@ -346,16 +345,9 @@
   (let [dir      (Files/createTempDirectory (:scratch-dir app) "fixture-runtime-" (make-array FileAttribute 0))
         context  (atom nil)
         results  (atom {})
-        complete (fn [{:task/keys [name run output]}]
-                   (let [ctx   @context
-                         value (if output
-                                 (collet/read-output ctx output)
-                                 (get-in @(:results (get @(:runs ctx) run)) [name :output/value]))]
-                     (try
-                       (row-check! checks fixture name value)
-                       (swap! results assoc name {:preview (data/preview value)})
-                       (finally
-                        (when-let [close (:collet/close (meta value))] (close))))))
+        complete (fn [{:task/keys [name] :as task}]
+                   (let [preview (execution/with-task-value @context task #(checked-preview checks fixture name %))]
+                     (swap! results assoc name {:preview preview})))
         ctx      (collet/context {:data-dir         (str dir)
                                   :on-task-complete complete})]
     (reset! context ctx)

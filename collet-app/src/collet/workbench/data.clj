@@ -1,7 +1,7 @@
 (ns collet.workbench.data
   (:require [clojure.edn :as edn]
-            [clojure.string :as str]
             [clojure.walk :as walk]
+            [collet.arrow :as arrow]
             [collet.core :as collet]
             [collet.stream :as stream]
             [collet.utils :as utils]
@@ -84,10 +84,13 @@
    (assoc (collet/compile-pipeline spec) :collet.workbench/source edn)))
 
 
+(def ^:private preview-limit 100)
+
+
 (defn- bounded
-  ([value]
-   (bounded value true))
   ([value consume-deferred?]
+   (bounded value consume-deferred? nil))
+  ([value consume-deferred? total]
    (let [nodes      (volatile! 2000)
          characters (volatile! 32768)
          clipped    (volatile! false)
@@ -97,8 +100,7 @@
        [(visit [x depth]
           (cond
             (or (> depth 6) (neg? (vswap! nodes dec)) (neg? @characters)) (clip)
-            (and (not consume-deferred?)
-                 (or (instance? clojure.lang.LazySeq x) (:ds-seq (meta x))))
+            (and (or (not consume-deferred?) (pos? depth)) (stream/deferred? x))
             (do (vreset! deferred true) "<deferred sequence; inspect the retained task output>")
             (string? x) (let [n (min 4000 (max 0 @characters) (count x))]
                           (vswap! characters - n)
@@ -107,14 +109,17 @@
             (map? x) (do (when (> (count x) 50) (vreset! clipped true))
                          (into {} (map (fn [[k v]] [k (visit v (inc depth))])) (take 50 x)))
             (or (sequential? x) (set? x))
-            (loop [tail  (seq x)
+            ;; Test the budget before asking a cursor for its next batch.
+            (loop [tail  x
                    items []]
-              (cond
-                (nil? tail) items
-                (or (= 100 (count items)) (not (pos? @characters)) (not (pos? @nodes)))
-                (do (vreset! clipped true) items)
-                :else (let [item (visit (first tail) (inc depth))]
-                        (recur (next tail) (conj items item)))))
+              (if (or (= preview-limit (count items)) (not (pos? @characters)) (not (pos? @nodes)))
+                (let [n (or (when (zero? depth) total)
+                            (when (or (vector? x) (set? x) (list? x)) (count x)))]
+                  (when (not= n (count items)) (vreset! clipped true))
+                  items)
+                (if-let [xs (seq tail)]
+                  (recur (rest xs) (conj items (visit (first xs) (inc depth))))
+                  items)))
             (or (nil? x)
                 (boolean? x)
                 (number? x)
@@ -170,66 +175,95 @@
 
 
 (defn- selector-paths
-  ([value]
-   (vec (take 500 (selector-paths value [] [] 0))))
+  ([value row-context?]
+   (into []
+         (comp (take 500)
+               (filter #(or (not row-context?) (> (count (:path %)) 1)))
+               (map (fn [{:keys [selector] :as entry}]
+                      (assoc entry :selector (pr-str (if row-context? (assoc selector 0 :$mapper/item) selector))))))
+         (selector-paths value [] [] 0)))
   ([value path selector depth]
    (when (< depth 6)
      (mapcat (fn [[k v]]
                (let [path'     (conj path (if (number? k) k (label k)))
                      selector' (conj selector k)]
-                 (cons {:path path' :selector (pr-str selector')}
+                 (cons {:path path' :selector selector'}
                        (selector-paths v path' selector' (inc depth)))))
       (cond (map? value) (take 50 value)
             (sequential? value) (map-indexed vector (take 100 value)))))))
 
 
-(defn preview [value]
-  (let [row-context? (or (ds/dataset? value) (utils/ds-seq? value))
-        records      (or row-context? (sequential? value))
-        projection   (bounded (cond (ds/dataset? value) (or (seq (ds/rows value)) [])
-                                    (utils/ds-seq? value) (stream/rows value)
-                                    :else value))
-        shown        (:value projection)
-        rows         (when (and records (seq shown) (every? map? shown)) shown)
-        columns      (when rows (vec (take 30 (distinct (mapcat keys rows)))))
+(defn- render-preview [projection representation fields]
+  (let [shown        (:value projection)
+        row-context? (not= "value" representation)
+        records      (or row-context? (sequential? shown))
+        rows         (when (and records (or (seq shown) (seq fields)) (every? map? shown)) shown)
+        names        (when rows (into [] (comp (distinct) (take 31)) (concat fields (mapcat keys rows))))
+        columns      (take 30 names)
         printable    (source shown)]
     {:value           (json-value shown)
      :edn             (subs printable 0 (min 50000 (count printable)))
      :columns         (mapv label columns)
-     :representation  (cond (ds/dataset? value) "dataset"
-                            (utils/ds-seq? value) "dataset-batches"
-                            :else "value")
+     :representation  representation
      :selectorContext (when row-context? "mapper-row")
      :columnSelectors (mapv #(pr-str (if row-context? [:$mapper/item %] [0 %])) columns)
-     :selectors       (if row-context?
-                        (mapv #(assoc % :selector (pr-str (into [:$mapper/item] (rest (read-edn (:selector %))))))
-                              (filter #(> (count (:path %)) 1) (selector-paths shown)))
-                        (selector-paths shown))
+     :selectors       (selector-paths shown row-context?)
      :rows            (when rows (mapv #(mapv (fn [k] (json-value (get % k))) columns) rows))
      :count           (when records (count shown))
      :truncated       (boolean (or (:truncated projection)
                                    (> (count printable) 50000)
-                                   (and rows (> (count (distinct (mapcat keys rows))) 30))))
+                                   (> (count names) 30)))
      :type            (cond rows "table"
                             records "sequence"
-                            (map? value) "map"
+                            (map? shown) "map"
                             :else "scalar")}))
 
 
-(defn observed-value [value]
-  (:value (bounded (if (ds/dataset? value) (vec (take 100 (ds/rows value))) value) false)))
+(defn- sample-table [input check!]
+  (stream/with-cursor [cur input]
+    (let [{:keys [columns physical? batches rows-count]} (stream/discover-batches cur)
+          dataset? (ds/dataset? input)
+          decode   (arrow/input-decoder columns physical?)
+          rows     (cond->> (stream/rows batches) decode (map decode))
+          fields   (or (some->> (:fields columns)
+                                (map :key))
+                       (when dataset? (ds/column-names input)))
+          total    (if dataset? (ds/row-count input) rows-count)]
+      (when check! (check! rows))
+      (let [projection (bounded rows true total)]
+        {:value   (:value projection)
+         :preview (render-preview projection (if dataset? "dataset" "dataset-batches") fields)}))))
 
 
-(defn observation-preview
-  "Build an inspector preview without realizing live sequences."
+(defn preview
+  "Sample an explicit result. Optional row assertions share the same bounded
+  traversal and must consume their input before returning."
+  ([value]
+   (preview value nil))
+  ([value check!]
+   (let [input (stream/writer-input value preview-limit)]
+     (if (or (ds/dataset? input) (utils/ds-seq? input))
+       (:preview (sample-table input check!))
+       (let [sample (fn [items]
+                      (when check! (check! items))
+                      (render-preview (bounded items true) "value" nil))]
+         (if (stream/managed? input)
+           (stream/call-with-close input sample)
+           (sample input)))))))
+
+
+(defn observe
+  "Derive the inspector value and its wire preview from one passive sample."
   [value]
   (if (ds/dataset? value)
-    (preview value)
-    (let [projection (bounded value false)
-          result     (preview (:value projection))]
-      (assoc result
-        :deferred (:deferred projection)
-        :truncated (or (:truncated projection) (:truncated result))))))
+    (sample-table value nil)
+    (let [projection (bounded value false)]
+      {:value   (:value projection)
+       :preview (assoc (render-preview projection "value" nil) :deferred (:deferred projection))})))
+
+
+(defn observation-preview [value]
+  (:preview (observe value)))
 
 
 (defn validate [spec]

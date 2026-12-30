@@ -4,7 +4,7 @@
             [clojure.java.io :as io]
             [clojure.string :as str]
             [clojure.test :refer [deftest is]]
-            [collet.actions.http :as http]
+            [collet.actions.http]
             [collet.actions.llm]
             [collet.actions.s3 :as s3]
             [collet.actions.sparql]
@@ -15,6 +15,7 @@
             [collet.workbench-test :refer [with-workbench]]
             [collet.workbench.data :as data]
             [collet.workbench.fixtures :as fixtures]
+            [hato.client :as hato]
             [llm.sdk.http :as sdk-http]
             [tech.v3.dataset :as ds])
   (:import [java.io ByteArrayInputStream InputStream]
@@ -74,7 +75,7 @@
         config   (cond-> (configuration) (:oversized? options) (assoc :max-image-bytes 1024))
         ctx      (collet/context {:data-dir (str root "/data")})]
     (try
-      (with-redefs-fn {#'http/http-request (transport handler)
+      (with-redefs-fn {#'hato/request (transport handler)
                        (ns-resolve 'collet.actions.http 'oauth-sessions) (atom {})}
         (fn []
           (let [run    @(collet/start ctx (collet/compile-pipeline spec) config)
@@ -135,20 +136,20 @@
     (try
       (with-open [connection (.getConnection repo)]
         (.execute (.prepareUpdate connection "INSERT DATA { GRAPH <urn:untouched> { <urn:s> <urn:p> 1 } }"))
-        (with-redefs [http/http-request (fn [req]
-                                          (if (= "http://fixture/rdfox" (:url req))
-                                            (do (swap! writes conj (:body req))
-                                                (.execute (.prepareUpdate connection (:body req)))
-                                                {:status 204 :body "" :headers {}})
-                                            (source req)))
-                      sdk-http/request  (fn [req]
-                                          (is (= "http://fixture/jev/systemone" (:url req)))
-                                          (is (= "true" (get-in req [:headers "TypeSafe-Danger-Zone-Images"])))
-                                          (swap! images conj (vec (.decode (Base64/getDecoder) ^String (get-in req [:body :assets "original" :data_base64]))))
-                                          {:status 200 :headers {} :body answer})
-                      s3/upload-file    (fn [{:keys [bucket file-name input]}]
-                                          (swap! uploads conj (vec input))
-                                          {:bucket bucket :key file-name :etag "fixture-etag"})]
+        (with-redefs [hato/request     (fn [req]
+                                         (if (= "http://fixture/rdfox" (:url req))
+                                           (do (swap! writes conj (:body req))
+                                               (.execute (.prepareUpdate connection (:body req)))
+                                               {:status 204 :body "" :headers {}})
+                                           (source req)))
+                      sdk-http/request (fn [req]
+                                         (is (= "http://fixture/jev/systemone" (:url req)))
+                                         (is (= "true" (get-in req [:headers "TypeSafe-Danger-Zone-Images"])))
+                                         (swap! images conj (vec (.decode (Base64/getDecoder) ^String (get-in req [:body :assets "original" :data_base64]))))
+                                         {:status 200 :headers {} :body answer})
+                      s3/upload-file   (fn [{:keys [bucket file-name input]}]
+                                         (swap! uploads conj (vec input))
+                                         {:bucket bucket :key file-name :etag "fixture-etag"})]
           (let [run @(collet/start ctx (collet/compile-pipeline spec) config)]
             (is (= :done (:run/status run)) (pr-str (:run/error run)))
             (is (= 2 (count @writes)))
@@ -218,8 +219,7 @@
                         (catch Exception e (data/error-data e))))]
     (is (nil? (collet/find-action spec :dash-url)))
     (is (empty? (filter #(= :authorization (:name %)) (:setup (collet/find-task spec :classify-images)))))
-    (with-redefs [http/http-request (http/wrap-unexceptional-status
-                                     (constantly {:status 503 :body "{\"error\":{\"message\":\"fixture unavailable\"}}"}))]
+    (with-redefs [hato/request (constantly {:status 503 :body "{\"error\":{\"message\":\"fixture unavailable\"}}"})]
       (let [error (evaluate :save-metadata-to-rdfox)]
         (is (some #{"SPARQL action failed."} (:causes error)))
         (is (not (str/includes? (pr-str error) sentinel)))))

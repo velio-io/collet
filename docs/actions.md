@@ -123,6 +123,20 @@ key to flatten items if your sequence has nested sequences. `:mapper` action wil
 item and a boolean value representing if there's more items left in the sequence. Those values can be accessed by
 using `:$mapper/item` and `:$mapper/has-next-item` keywords in the surrounding actions (in the same task).
 
+Mapper reads one row ahead. A batch reader can expire during that read,
+so mapper copies the current row and finishes any deferred list cells
+first. A large list can therefore take memory proportional to its length.
+Empty input produces no iterations, including when mapper is part of
+`:enrich`. To preserve a grouped column through task handoff, return the
+whole row, for example `[:state :city :current]` for a mapper named `:city`.
+
+An untagged lazy sequence can start with ordinary nil values or absent
+batches. Mapper preserves the values if the first two items give no
+evidence of a dataset. If a lazy batch producer can start with several
+absent or empty batches, use `(collet.stream/view open-batches {})`, where
+`open-batches` returns a fresh traversal. This lets mapper skip absent
+batches without guessing. A vector already has all its items available.
+
 ```clojure
 {:actions  [{:name   :city
              :type   :mapper
@@ -211,6 +225,14 @@ hood. You can think of it as a dataframes. You must provide a `:sequence` key wh
 the resulting dataset. Available transformations are: `:flatten` `:group` `:join` `:fold` `:filter` `:order` `:select`
 `:map`. If you need to format some columns while creating a dataset you can provide a `:parse` key with a map of
 column names and their types (e.g. `{:column-name-1 :instant :column-name-2 int32}`).
+
+`:select` accepts `:columns`, `:drop-cols`, `:rows` and `:drop-rows`. Row positions
+start at zero and count across the whole input, including input that arrives in
+several batches. `[[:select {:rows [0 1]}]]` always returns the first two rows. A
+position in `:rows` past the end of the input is an error, and `:drop-rows` ignores
+one. With both options, `:drop-rows` counts the rows that `:rows` selected. Batched
+input rejects negative positions. List `:rows` in ascending order to keep the result
+streaming. Any other order loads the batches that contain a selected row.
 
 ```clojure
 ;; let's say you have a dataset like this:
@@ -464,8 +486,16 @@ With `:switch` action you can create multiple branches which will be invoked if 
 
 ### Stats
 
-`stats` action calculates basic statistics for the input collection. You can provide a `:metrics` key with a map of
-metrics you want to calculate. Available metrics are: `:sum` `:mean` `:median` `:min` `:max` `:quartiles`.
+The `:stats` action accepts rows, a dataset or a stream of dataset
+batches. It calculates the requested metrics over all rows using logical
+column names. Nil batches and empty batches contribute no rows. The
+action opens a batch source once and keeps its column buffers available
+until all metrics finish. This is an eager operation. Size memory for the
+selected input and any working space the metrics need.
+
+Use `:metrics` to name each result and specify its operation and column.
+The available operations are `:sum`, `:mean`, `:median`, `:min`, `:max`
+and `:quartiles`.
 
 ```clojure
 ;;data
@@ -613,12 +643,21 @@ The request map can contain the following keys:
 - `:options` - HoneySQL format query options
 - `:prefix-table?` - keys in the result set will be namespaced with the table name (default - true)
 - `:preserve-types?` - should a resulting data contain values in the same format as in the database (default - false)
-- `:fetch-size` - the number of rows to fetch from the database in a single batch (default - 4000)
+- `:fetch-size` - positive row fetch hint passed to the JDBC driver (default 5,000)
 - `:timeout` - the query timeout in seconds
 - `:concurrency` - a keyword that specifies the concurrency level: `:read-only`, `:updatable`
 - `:result-type` - a keyword that affects how the ResultSet can be traversed: `:forward-only`, `:scroll-insensitive`,
 - `:scroll-sensitive`
 - `:cursors` - a keyword that specifies whether cursors should be closed or held over a commit: `:close`, `:hold`
+
+The query consumes the result set and closes its connection before returning.
+Small results stay in memory. Reaching `:fetch-size` or crossing the estimated
+8 MiB buffer target starts a temporary spill. Arrow-compatible rows become
+replayable dataset batches of at most 4,096 rows. A single wide row can
+exceed the byte target. Dynamic rows use a lazy sequence backed by JSON lines.
+Inside a task, Collet releases the files at scope exit. Direct callers should
+use `collet.stream/with-resources` or `collet.stream/close!`, especially when
+stopping early. JSON files are also released at the end of the sequence.
 
 ```clojure
 {:name  :products-bought-by-users
@@ -728,9 +767,21 @@ copy), or an HTTP(S) URL with optional `:request-options`. Explicit `:format :te
 writes a literal string; `:bytes` writes a byte array, and `:edn` writes an EDN
 value. For datasets, EDN writes one vector of rows, and JSON writes one array of
 records. CSV writes the header once and aligns later batches by column name.
-Arrow IPC and Parquet require matching column names, order, and datatypes across
-batches. Decimal columns need a value in each batch, and later values must fit the
-first batch's precision and scale. Parquet uses ZSTD compression and a temporary
+
+A CSV header uses the short name of a column, so `:user/id` becomes `id`. If two
+columns would share a short name, those columns keep their namespace. For example,
+`:user/id`, `:order/id` and `:label` become `user/id`, `order/id` and `label`. Adding
+a column with the same short name therefore changes the header of the existing one.
+
+When an empty reader supplies a schema, CSV can still write the requested
+header and Parquet keeps the declared column types. The sink closes its
+reader on success or failure. A replayable source remains available.
+
+Arrow IPC and Parquet infer types such as lists and local date-times from the first
+200 rows when the input carries no column types. Maps, keywords and mixed values
+need a different representation first. Both formats require matching column names,
+order, and datatypes across batches. Decimal columns need a value in each batch,
+and later values must fit the first batch's precision and scale. Parquet uses ZSTD compression and a temporary
 Arrow IPC file during conversion. Supply a sequence of bounded-size datasets for
 large exports. `:encoding` defaults to `"UTF-8"` for text formats.
 The sink publishes the completed file after closing its staging output, then
@@ -846,10 +897,10 @@ Each traversal opens a new reader. Keep the local file available and unchanged
 throughout the task. S3 downloads the entire object once to local disk, then
 closes its response and client. Capped reads, non-seekable sources and local
 paths containing glob characters also use a temporary file. The task closes
-open readers and deletes any staged input even on early exit or failure. In
-standalone Clojure, wrap both the read and consumption in
-`collet.stream/with-resources` or call `((:collet/close (meta batches)))` in
-`finally`.
+open readers before deleting its staged copy, including on early exit or
+failure. It leaves the original local file intact. In standalone Clojure,
+wrap both the read and consumption in `collet.stream/with-resources` or call
+`(collet.stream/close! batches)` in `finally`.
 
 For both file and S3 reads, `:batch-size` sets the maximum number of rows per
 Arrow batch in `:as :batches` mode. It accepts integers from 1 to 4096 and
@@ -873,6 +924,12 @@ an empty sequence with the schema in its metadata. This keeps `:not-empty?`
 false and lets a CSV sink with `:csv-header? true` write just the header.
 If the mapper changes the row shape,
 Collet infers a new schema unless the task supplies `:arrow-columns`.
+
+On typed batches, slicer's `:select` keeps the requested column order.
+Its `:map` preserves untouched columns and infers types for added or replaced
+columns. If a new column may appear after the first 200 rows, declare the
+producer task's output schema before handing it to another task. See
+[slicer output from typed batches](arrow.md#slicer-output-from-typed-batches).
 
 Parquet sinks preserve UUIDs, timestamp precision, lists and structs from
 these batches. The [Arrow schema](arrow.md) restricts map keys and values to
@@ -1055,7 +1112,10 @@ Batch input to slicer filter, map, select, partition, and join yields dataset
 batches. A mapper consumes these directly. In Clojure, use
 `(mapcat ds/rows batches)` for a row traversal. In-memory datasets keep
 their single-dataset result. Batch joins stage rows and keys on local disk and
-emit left rows in source order, including unmatched rows.
+emit left rows in source order, including unmatched rows. Each traversal
+reads the same staged files with its own cursor. Closing a cursor leaves
+other readers and replay available. Closing the result releases the readers
+and removes the join directory.
 
 A strict join accepts `:strict {:source-hash :sha256 :target-hash :upload-sha256}`
 alongside the normal join options. It requires a nonblank string identity and
@@ -1071,6 +1131,13 @@ visits each partition row in turn. Nested Arrow input carries its declared
 schema into the partition's List of Structs. For nested data that lacks a
 schema, declare the input schema before partitioning.
 
+Partition opens a batch source once per traversal. When the input schema
+is discovered on read, inspect it with `stream/schema` on the partition
+cursor or an emitted batch. The output handle exposes only fields known
+before opening. A typed empty reader keeps its schema on the cursor and
+yields no groups. Use [a scoped cursor](batch-streaming.md#traversal)
+for a partial read. Closing it leaves a replayable parent available.
+
 ### HTTP pagination, authentication, and polling
 
 Use `:auth {:type :basic :username user :password password}`,
@@ -1081,7 +1148,10 @@ authentication use `:in :query`. For OAuth2 pass `:type :oauth2`,
 or `:grant-type :client_credentials`. Optional `:scope` accepts a string or
 vector of strings. Collet refreshes before expiry and retries once on 401.
 Replacement refresh tokens live only in memory. Managed requests reject
-cross-origin pagination and do not forward credentials through redirects.
+cross-origin pagination and disable redirects. Use `:http-client` to pass
+Hato client options or a prebuilt Java HTTP client. Managed requests preserve
+the supplied client options and require `:redirect-policy :never` if a
+redirect policy is specified. A prebuilt client must have redirects disabled.
 
 Use `:pagination` with one of these modes.
 
@@ -1100,21 +1170,40 @@ by a file-backed sequence of datasets in page order. The request writes each
 nonempty page to a temporary Arrow IPC file before fetching the next page.
 Pages are decoded when consumed and can be traversed again. The request's
 in-memory data is bounded by page size, while temporary storage grows with
-the result. Direct callers can close the body when finished. Collet removes
-partial files on request failure and collects files after the result and its
-traversals become unreachable or when the JVM shuts down normally.
+the result. Collet removes partial files on request failure and deletes page
+files when the task's resource scope exits, after its parallel branches finish.
+Counting the body returns the number of nonempty pages without reading
+any files. For a partial read, use `collet.stream/with-cursor`. Closing the
+body waits for any page read in progress, closes all cursors and removes
+the files. A new traversal or an unread lazy tail then reports
+`http-pagination-closed`.
+
+Use action-level `:return [:body]` to hand off paginated rows as a dataset. If
+the result can be empty, set the producer task's `:arrow-columns` so Collet can
+publish an empty dataset with the expected schema.
 
 Opt into retries with `:retry {:max-retries 3 :statuses #{429 502 503}
 :backoff-ms 250 :max-delay-ms 30000}`. Add `:transport? true` to retry I/O
-errors. A `Retry-After` header takes precedence. Choose retry settings with
-the endpoint's effects in mind. `:empty-body :error` rejects an empty
-response. `:empty-body :nil` normalizes it. `:response-spec` validates the
-decoded response body using Malli.
+errors. A `Retry-After` header takes precedence. Retries, OAuth replay after
+a `401`, and continuation requests from polling or pagination require a
+replayable body, such as a string, byte array, or multipart file. A single
+request can send an open stream or an opaque body publisher. Choose retry
+settings with the endpoint's effects in mind.
+`:empty-body :error` rejects an empty response. `:empty-body :nil` normalizes
+it. `:response-spec` validates the decoded response body using Malli.
+Live requests and HTTP fixtures both use `:unexceptional-status` to decide
+which response statuses to accept.
+`request` accepts custom synchronous Hato `:middleware`. It rejects
+`:async? true` before sending.
 
-The `:collet.actions.http/poll` action uses the same request parameters and
-`:poll {:until [:= [:body :status] "done"] :interval-ms 1000
-:deadline-ms 120000}`. Add `:fail-when` for a terminal error response.
-The deadline includes requests, retries, and waits.
+The `:collet.actions.http/poll` action returns a materialized response map.
+It uses synchronous requests with the default middleware.
+Set `:as` to `:json`, `:text` (the default), or `:byte-array`. Use
+`:collet.actions.http/request` for `:auto`, `:stream`, or `:pagination`.
+Pass `:poll {:until [:= [:body :status] "done"] :interval-ms 1000
+:deadline-ms 120000}` to poll until a condition matches. Add `:fail-when` for
+a terminal error response. Conditions read the full response map. The deadline
+includes requests, retries, and waits.
 
 ### Inspect and encode original images
 

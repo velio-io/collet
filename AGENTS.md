@@ -285,7 +285,7 @@ change. Check the diff and the affected callers, including package tests.
 | Modular artifact compatibility | `docs/module-migration.md` |
 | Versioning or publication | `docs/releasing.md` |
 | Deployment image | `collet-app/deploy.md` |
-| Future architecture | `COLLET_NEXT.md` |
+| Roadmap and future architecture | [Roadmap issue](https://github.com/velio-io/collet/issues/104) |
 
 ## Reference Docs
 

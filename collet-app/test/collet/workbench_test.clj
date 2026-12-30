@@ -4,6 +4,7 @@
             [collet.action :as action]
             [collet.core :as collet]
             [collet.store :as store]
+            [collet.stream :as stream]
             [collet.workbench :as wb]
             [collet.workbench.authoring :as authoring]
             [collet.workbench.data :as data]
@@ -11,7 +12,8 @@
             [collet.workbench.http :as http]
             [collet.workbench.inspection :as inspection]
             [collet.workbench.wire :as wire]
-            [com.brunobonacci.mulog :as ml])
+            [com.brunobonacci.mulog :as ml]
+            [tech.v3.dataset :as ds])
   (:import [java.nio.file Files FileVisitOption]
            [java.nio.file.attribute FileAttribute]
            [java.net URI]
@@ -849,3 +851,49 @@
                       (dotimes [_ 2]
                         (is (string? (:url (wb/inspect! app {:session-id id :task-name "source" :action-name "first"})))))))
     (is (< (/ (- (System/nanoTime) started) 1e6) 5000))))
+
+
+(deftest action-preview-defers-live-values-until-task-handoff
+  (with-workbench [app]
+                  (let [events       (atom [])
+                        input        (stream/view #(do (swap! events conj :open)
+                                                       (with-meta [(ds/->dataset {:id [1 2]})]
+                                                                  {:collet/close (fn [] (swap! events conj :close))}))
+                                                  {})
+                        spec         {:name  :test
+                                      :tasks [{:name       :rows
+                                               :keep-state true
+                                               :actions    [{:name :read :type :clj/identity :params [1]}
+                                                            {:name      :pass
+                                                             :type      :clj/identity
+                                                             :params    ['rows]
+                                                             :selectors {'rows [:state :read]}}]}]}
+                        {:keys [id]} (session! app spec)
+                        execute      collet/execute-actions]
+                    (with-redefs [collet/execute-actions
+                                  (fn [actions ctx]
+                                    (let [result (execute actions ctx)]
+                                      (if (= 1 (get-in result [:state :read]))
+                                        (assoc-in result [:state :read] input)
+                                        result)))]
+                      (execute! app id "rows" "action" 0)
+                      (is (empty? @events))
+                      (execute! app id "rows" "action" 1)
+                      (is (= [:open :close] @events))
+                      (is (= [[1] [2]]
+                             (get-in @(get @(:sessions app) (java.util.UUID/fromString id))
+                                     [:tasks :rows :handoff-preview :rows])))))))
+
+
+(deftest inspector-captures-the-same-logical-rows-as-the-preview
+  (let [app     {:closed? (atom false) :inspect-values (atom []) :events (atom {:sequence 0 :items []})}
+        columns {:version 1 :fields [{:key :item/id :name "item_id" :type :int64}]}
+        dataset (vary-meta (ds/->dataset {:item_id [7]}) merge (stream/declared-meta columns))
+        reads   (atom 0)
+        rows    ds/rows]
+    (with-redefs [ds/rows (fn [value] (swap! reads inc) (rows value))]
+      (#'wb/capture! app {:result dataset}))
+    (let [sample (first @(:inspect-values app))]
+      (is (= [{:item/id 7}] (:result sample)))
+      (is (= [{"item/id" 7}] (get-in sample [:preview :value])))
+      (is (= 1 @reads)))))

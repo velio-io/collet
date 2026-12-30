@@ -1,10 +1,12 @@
 (ns pod.collet.core-test
   (:require
    [bencode.core :as bencode]
+   [clojure.edn :as edn]
    [clojure.test :refer [deftest is]]
    [clojure.walk :as walk]
    [collet.core :as collet]
    [collet.main :as main]
+   [collet.test-fixtures :as tf]
    [pod.collet.core :as sut])
   (:import
    (java.io PushbackInputStream)
@@ -83,10 +85,29 @@
           (is (some #(= "pod.collet.core" (get % "name"))
                     (get response "namespaces"))))
 
+        (let [path (str data-dir "/context.edn")]
+          (spit path "{}")
+          (doseq [rows [[] [{:id 2} {:id 1}] []]]
+            (let [options {:pipe-spec    (pr-str (tf/typed-pipeline rows))
+                           :pipe-config  "{}"
+                           :context-file path
+                           :task-name    :load}]
+              (bencode/write-bencode stdin
+                                     {"op"   "invoke"
+                                      "var"  "pod.collet.core/run-task"
+                                      "args" (pr-str [options])})
+              (.flush stdin)
+              (let [reply (bytes->strings (bencode/read-bencode stdout))]
+                (is (= ["done"] (get reply "status")) (pr-str reply))
+                (is (= rows
+                       (some-> (get reply "value")
+                               edn/read-string)))
+                (is (= rows (get-in (edn/read-string (slurp path)) [:state :load])))))))
         (bencode/write-bencode stdin {"op" "shutdown"})
         (.flush stdin)
         (is (.waitFor process 10 TimeUnit/SECONDS))
         (is (zero? (.exitValue process))))
       (finally
        (when (.isAlive process)
-         (.destroyForcibly process))))))
+         (.destroyForcibly process))
+       (delete-tree! (.toPath (java.io.File. data-dir)))))))
