@@ -12,7 +12,7 @@
         io.zalky/cues               {:mvn/version "0.2.1"
                                      :exclusions  [com.taoensso/encore
                                                    net.openhft/chronicle-queue]}
-        com.taoensso/encore         {:mvn/version "3.172.1"}
+        com.taoensso/encore         {:mvn/version "3.173.1"}
         net.openhft/chronicle-queue {:mvn/version "2026.7"
                                      :exclusions  [net.openhft/chronicle-analytics]}
         org.slf4j/slf4j-nop         {:mvn/version "2.0.20"}}

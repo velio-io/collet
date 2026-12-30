@@ -15,7 +15,7 @@
 
  :deps
  {org.clojure/clojure                  {:mvn/version "1.12.8"}
-  org.datalevin/datalevin-embedded     {:mvn/version "1.2.11"}
+  org.datalevin/datalevin-embedded     {:mvn/version "1.2.13"}
   weavejester/dependency               {:mvn/version "1.0.1"}
   metosin/malli                        {:mvn/version "0.20.3"}
   diehard/diehard                      {:mvn/version "0.12.1"}

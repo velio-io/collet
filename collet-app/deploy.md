@@ -34,6 +34,18 @@ The application library JAR can be installed independently with
 `bb install collet-app`; the executable artifact remains
 `collet-app/target/collet.jar` with main namespace `collet.main`.
 
+## Upgrading Datalevin from 1.2.11 to 1.2.13
+
+Existing databases open without a migration. Stop Collet and back up the entire
+`COLLET_DATA_DIR` first, and keep the copy for rollback. To rehearse, start the
+new build on a separate copy, check saved pipelines, drafts and run history,
+then save a new pipeline version and confirm that it survives a restart.
+
+[Datalevin 1.2.13](https://github.com/datalevin/datalevin/blob/1.2.13/CHANGELOG.md#1213-2026-12-16)
+keeps the storage settings of existing databases. New databases use about 5%
+more space in exchange for faster reads and writes. Collet's EDN and Parquet
+artifact files are not affected.
+
 ## Java4Shell (CVE-2026-114938)
 
 Java4Shell affects the HotSpot Base64 decoder on x86-64 systems with AVX-512
