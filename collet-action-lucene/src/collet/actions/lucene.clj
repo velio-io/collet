@@ -4,6 +4,8 @@
    [clojure.string :as string]
    [clojure.walk :as walk]
    [collet.action :as action]
+   [collet.arrow]
+   [collet.stream :as stream]
    [collet.utils :as utils]
    [malli.core :as m]
    [malli.error :as me]
@@ -375,11 +377,14 @@
 (defn- index-datasets!
   "Indexes a sequence of datasets into the writer"
   [^IndexWriter writer datasets opts stats-atom]
-  (doseq [[batch-idx dataset] (map-indexed vector datasets)]
-    (let [batch-opts (assoc opts
-                       :source-id
-                       (or (:source-id opts) (str "batch-" batch-idx)))]
-      (index-dataset! writer dataset batch-opts stats-atom))))
+  (stream/with-cursor [cursor datasets]
+    (let [logical (collet.arrow/batch-reader (stream/reader-meta cursor))]
+      (stream/reduce-batches
+       (fn [idx batch]
+         (index-dataset! writer (logical batch) (if (:source-id opts) opts (assoc opts :source-id (str "batch-" idx))) stats-atom)
+         (inc idx))
+       0
+       cursor))))
 
 
 ;; ========================================
@@ -524,7 +529,7 @@
   [{:keys [index-path input docs-path] :as opts}]
   (let [start-time (System/currentTimeMillis)
         stats-atom (atom {:indexed 0 :failed 0 :skipped 0 :errors []})
-        data       (or input docs-path)
+        data       (stream/writer-input (or input docs-path))
         index-opts (select-keys opts [:ram-buffer-mb :open-mode :analyzer])]
 
     (when-not data
@@ -536,13 +541,12 @@
         (and (string? data) (.exists (io/file data)))
         (walk-and-index writer data opts stats-atom)
 
-        ;; Empty collection - no-op
-        (and (sequential? data) (empty? data))
-        @stats-atom
-
-        ;; Sequence of datasets
+        ;; A tagged view can be empty. Let the indexing cursor find EOF.
         (utils/ds-seq? data)
         (index-datasets! writer data opts stats-atom)
+
+        (and (sequential? data) (empty? data))
+        @stats-atom
 
         ;; Single dataset
         (ds/dataset? data)
@@ -1148,26 +1152,48 @@
        (throw (Exception. "Lucene query is invalid"))))))
 
 
-(defmethod action/action-fn ::index
-  [_]
-  (fn [{:keys [index-path input docs-path] :as opts}]
-    (index! (assoc opts
-              :index-path index-path
-              :input (or input docs-path)))))
+(action/defaction index
+  "Index records from supported files into Lucene"
+  {::action/catalogue {:params-schema
+                       [:map
+                        [:index-path :string]
+                        [:docs-path {:optional true} :string]
+                        [:input {:optional true} :any]
+                        [:extensions {:optional true} [:set :any]]
+                        [:exclude-patterns {:optional true} [:set :any]]
+                        [:dataset-opts {:optional true} :map]
+                        [:commit-every-n {:optional true} :int]
+                        [:fail-fast? {:optional true} :boolean]
+                        [:open-mode {:optional true} [:enum :create :create-or-append :append]]
+                        [:ram-buffer-mb {:optional true} number?]
+                        [:analyzer {:optional true} :any]]
+                       :effects "filesystem read and index write"
+                       :notes ""
+                       :example
+                       {:name   :index
+                        :params {:index-path "data/index" :docs-path "data/orders" :extensions #{:parquet}}}}}
+  [{:keys [index-path input docs-path] :as opts}]
+  (index! (assoc opts
+            :index-path index-path
+            :input (or input docs-path))))
 
 
-(defmethod action/action-fn ::query
-  [_]
-  (fn [{:keys [index query default analyzer searcher limit offset fields include-score?]}]
-    (let [query-str (compile-lucene-query query)]
-      (-> {:index-path index
-           :query      query-str}
-          (utils/assoc-some
-           :analyzer analyzer
-           :searcher searcher
-           :default-field default
-           :limit limit
-           :offset offset
-           :fields fields
-           :include-score? include-score?)
-          (search)))))
+(action/defaction query
+  "Search a Lucene index"
+  {::action/catalogue {:params-schema [:map [:index :string] [:query :any] [:limit {:optional true} :int]]
+                       :effects       "filesystem read"
+                       :notes         "Supports QueryParser strings and runtime Lucene Query objects."
+                       :example       {:name :search :params {:index "data/index" :query "currency:EUR" :limit 20}}}}
+  [{:keys [index query default analyzer searcher limit offset fields include-score?]}]
+  (let [query-str (compile-lucene-query query)]
+    (-> {:index-path index
+         :query      query-str}
+        (utils/assoc-some
+         :analyzer analyzer
+         :searcher searcher
+         :default-field default
+         :limit limit
+         :offset offset
+         :fields fields
+         :include-score? include-score?)
+        (search))))

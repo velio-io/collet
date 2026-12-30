@@ -2,6 +2,7 @@
   (:require
    [clojure.string :as string]
    [clojure.walk :as walk]
+   [collet.stream :as stream]
    [malli.core :as m]
    [sci.core :as sci]
    [tech.v3.dataset :as ds])
@@ -102,10 +103,10 @@
 
 
 (defn ds-seq?
+  "Recognize a tagged handle or an already inspected dataset sequence."
   [data]
-  (or (-> data meta :ds-seq)
-      (and (sequential? data)
-           (ds/dataset? (first data)))))
+  (or (stream/batch-source? data)
+      (and (or (vector? data) (seq? data)) (ds/dataset? (first data)))))
 
 
 (defn make-dataset
@@ -131,7 +132,11 @@
   (walk/prewalk
    (fn [x]
      (cond
-       (ds-seq? x) (list (ds/select-rows (first x) (range (min 100 (ds/row-count (first x))))))
+       ;; Error reporting must never repeat an action or mask its exception.
+       (and (stream/deferred? x) (not (vector? x))) "<deferred sequence>"
+       (ds-seq? x) (if-let [batch (first x)]
+                     (list (ds/select-rows batch (range (min 100 (ds/row-count batch)))))
+                     [])
        (ds/dataset? x) (ds/select-rows x (range (min 100 (ds/row-count x))))
        (and (sequential? x) (not (map-entry? x))) (take 100 x)
        (fn? x) (-> ^Fn x .getClass .getName)
@@ -204,5 +209,7 @@
 
   ([ctx form vars]
    (let [ctx-fork (sci/fork ctx)
-         new-ctx  (sci/merge-opts ctx-fork {:namespaces {'user vars}})]
+         ;; Wrap values in SCI Vars so option merging does not traverse runtime datasets.
+         bindings (into {} (map (fn [[symbol value]] [symbol (sci/new-var symbol value)])) vars)
+         new-ctx  (sci/merge-opts ctx-fork {:namespaces {'user bindings}})]
      (sci/eval-form new-ctx form))))

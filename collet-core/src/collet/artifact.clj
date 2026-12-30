@@ -1,30 +1,20 @@
 (ns collet.artifact
   (:require
    [clojure.edn :as edn]
-   [clojure.string :as string]
-   [collet.arrow :as arrow]
-   [collet.durable :as durable])
+   [collet.durable :as durable]
+   [collet.parquet :as parquet]
+   [collet.schema :as schema]
+   [collet.stream :as stream])
   (:import
-   [java.io BufferedReader BufferedWriter InputStreamReader OutputStream OutputStreamWriter
-    PushbackReader]
-   [java.lang AutoCloseable]
+   [java.io BufferedReader BufferedWriter InputStreamReader OutputStream OutputStreamWriter PushbackReader]
    [java.nio.channels FileChannel]
    [java.nio.charset StandardCharsets]
-   [java.nio.file FileVisitOption Files LinkOption OpenOption Path Paths StandardCopyOption
-    StandardOpenOption]
+   [java.nio.file Files LinkOption NoSuchFileException OpenOption Path Paths StandardCopyOption StandardOpenOption]
    [java.nio.file.attribute FileAttribute]
    [java.security DigestInputStream DigestOutputStream MessageDigest]
-   [java.sql DriverManager]
    [java.time Duration Instant LocalDate LocalDateTime LocalTime]
    [java.util Base64 HexFormat UUID]
-   [java.util.regex Pattern]
-   [org.apache.arrow.c ArrowArrayStream Data]
-   [org.apache.arrow.memory RootAllocator]
-   [org.apache.arrow.vector.ipc ArrowFileReader]
-   [org.duckdb DuckDBConnection DuckDBResultSet]))
-
-
-(def ^:private arrow-batch-size 4096)
+   [java.util.regex Pattern]))
 
 
 (def ^:private no-link-options
@@ -112,32 +102,12 @@
   (str "sha256:" (.formatHex (HexFormat/of) bytes)))
 
 
-(defn- sha256-file
-  [^Path path]
-  (let [digest (MessageDigest/getInstance "SHA-256")]
-    (with-open [in (DigestInputStream.
-                    (Files/newInputStream path no-open-options)
-                    digest)]
-      (.transferTo in (OutputStream/nullOutputStream)))
-    (checksum (.digest digest))))
-
-
 (defn- force-file!
   [^Path path]
   (with-open [channel (->> (into-array OpenOption [StandardOpenOption/WRITE])
                            (FileChannel/open path))]
     (.force channel true))
   path)
-
-
-(defn- delete-tree!
-  [^Path path]
-  (when (exists? path)
-    (with-open [paths (Files/walk path (make-array FileVisitOption 0))]
-      (doseq [entry (sort-by str
-                             #(compare %2 %1)
-                             (iterator-seq (.iterator paths)))]
-        (Files/deleteIfExists ^Path entry)))))
 
 
 (defn- scalar-error!
@@ -148,9 +118,7 @@
         (pr-str path)
         ".")
    {:path       path
-    :value-type (some-> value
-                        class
-                        .getName)}))
+    :value-type (some-> value class .getName)}))
 
 
 (defn- portable-scalar
@@ -240,13 +208,18 @@
                                 :collet.error/invalid-scalar-artifact
                                 "Scalar artifact contains an invalid regex value."
                                 {:tag 'collet/regex :value value})))
-   'collet/local-date      #(parse-tagged-string 'collet/local-date LocalDate/parse %)
-   'collet/local-time      #(parse-tagged-string 'collet/local-time LocalTime/parse %)
-   'collet/local-date-time #(parse-tagged-string
-                             'collet/local-date-time
-                             LocalDateTime/parse
-                             %)
+   'collet/local-date      #(parse-tagged-string 'collet/local-date ^[CharSequence] LocalDate/parse %)
+   'collet/local-time      #(parse-tagged-string 'collet/local-time ^[CharSequence] LocalTime/parse %)
+   'collet/local-date-time #(parse-tagged-string 'collet/local-date-time ^[CharSequence] LocalDateTime/parse %)
    'collet/duration        #(parse-tagged-string 'collet/duration Duration/parse %)})
+
+
+(defn encode-row [row]
+  (pr-str (portable-scalar [] row)))
+
+
+(defn decode-row [text]
+  (edn/read-string {:readers scalar-readers :default reject-scalar-tag} text))
 
 
 (defn- read-edn-file
@@ -294,140 +267,53 @@
      :bytes    (Files/size path)}))
 
 
-(defn- sql-literal
-  [value]
-  (str "'" (string/replace (str value) "'" "''") "'"))
+(defn- part-path [^Path directory index]
+  (.resolve directory (str index ".parquet")))
 
 
-(defn- physical-descriptor
-  [descriptor]
-  (case (:type descriptor)
-    :struct
-    (update descriptor :fields #(mapv physical-descriptor %))
-
-    :map
-    (-> descriptor
-        (update :key-type physical-descriptor)
-        (update :value-type physical-descriptor))
-
-    (:list :fixed-size-list)
-    (update descriptor :element physical-descriptor)
-
-    :decimal
-    (if (or (= 256 (:bit-width descriptor))
-            (= :big-integer (:logical-type descriptor)))
-      (select-keys (assoc descriptor :type :string)
-                   [:key :name :type :nullable?])
-      descriptor)
-
-    (:time-nanoseconds :epoch-nanoseconds :duration)
-    (select-keys (assoc descriptor :type :int64)
-                 [:key :name :type :nullable?])
-
-    descriptor))
+(defn- payload-stats [files]
+  (let [digest (MessageDigest/getInstance "SHA-256")
+        bytes  (reduce (fn [total path]
+                         (with-open [in (DigestInputStream. (Files/newInputStream path no-open-options) digest)]
+                           (+ total (.transferTo in (OutputStream/nullOutputStream)))))
+                       0
+                       files)]
+    {:checksum (checksum (.digest digest)) :bytes bytes}))
 
 
-(defn- physical-schema
-  [schema]
-  (assoc schema :fields (mapv physical-descriptor (:fields schema))))
+(defn- payload-files [path artifact]
+  (if-let [n (:artifact/parts artifact)]
+    (map #(part-path path %) (range n))
+    [path]))
 
 
-(defn- physical-value
-  [descriptor value]
-  (when-some [value value]
-    (case (:type descriptor)
-      :struct
-      (reduce (fn [result field]
-                (assoc result
-                  (:key field)
-                  (physical-value field (get value (:key field)))))
-              {}
-              (:fields descriptor))
-
-      :map
-      (into {}
-            (map (fn [[key item]]
-                   [(physical-value (:key-type descriptor) key)
-                    (physical-value (:value-type descriptor) item)]))
-            value)
-
-      (:list :fixed-size-list)
-      (mapv #(physical-value (:element descriptor) %) value)
-
-      :decimal
-      (if (or (= 256 (:bit-width descriptor))
-              (= :big-integer (:logical-type descriptor)))
-        (str value)
-        value)
-
-      :time-nanoseconds
-      (if (instance? LocalTime value)
-        (.toNanoOfDay ^LocalTime value)
-        value)
-
-      :epoch-nanoseconds
-      (if (instance? Instant value)
-        (arrow/instant->nanos value)
-        value)
-
-      :duration
-      (if (instance? Duration value)
-        (arrow/duration->micros value)
-        value)
-
-      value)))
-
-
-(defn- arrow->physical-ipc!
-  [^Path source ^Path target schema]
-  (let [physical-schema   (physical-schema schema)
-        record-descriptor (assoc schema :type :struct)]
-    (with-open [writer (arrow/make-writer target physical-schema)]
-      (reduce (fn [record-count batch]
-                (let [rows (mapv #(physical-value record-descriptor %) batch)]
-                  (when (seq rows)
-                    (arrow/write writer rows))
-                  (+ record-count (count rows))))
-              0
-              (arrow/read-arrow-record-batches source schema)))))
-
-
-(defn- write-parquet!
-  [^Path source ^Path target]
-  (with-open [allocator  (RootAllocator.)
-              channel    (->> (into-array OpenOption [StandardOpenOption/READ])
-                              (FileChannel/open source))
-              reader     (ArrowFileReader. channel allocator)
-              stream     (ArrowArrayStream/allocateNew allocator)
-              connection (DriverManager/getConnection "jdbc:duckdb:")]
-    (Data/exportArrayStream allocator reader stream)
-    (.registerArrowStream ^DuckDBConnection connection "input" stream)
-    (with-open [statement (.createStatement connection)]
-      (.execute statement
-                (str "COPY input TO "
-                     (sql-literal target)
-                     " (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE "
-                     arrow-batch-size
-                     ")"))))
-  (force-file! target)
-  target)
+(defn- write-payload! [^Path ipc ^Path target {:keys [records max-row-bytes columns]}]
+  ;; DuckDB can coalesce up to 2,048 rows. Isolate wide IPC batches in
+  ;; numbered files so each native COPY and scan stays bounded.
+  (if (> (* (min records 2048) max-row-bytes) stream/byte-target)
+    (do (Files/createDirectory target no-file-attributes)
+        (parquet/write-parts! ipc columns #(part-path target %)))
+    (do (parquet/arrow-ipc->parquet! ipc target false)
+        nil)))
 
 
 (defn- manifest
   [artifact]
-  {:collet.artifact/version 1
-   :artifact/id             (str (:artifact/id artifact))
-   :artifact/run-id         (str (:artifact/run-id artifact))
-   :artifact/task-id        (str (:artifact/task-id artifact))
-   :artifact/kind           (:artifact/kind artifact)
-   :artifact/format         (:artifact/format artifact)
-   :artifact/version        (:artifact/version artifact)
-   :artifact/data-file      (artifact-data-file artifact)
-   :artifact/checksum       (:artifact/checksum artifact)
-   :artifact/bytes          (:artifact/bytes artifact)
-   :artifact/records        (:artifact/records artifact)
-   :artifact/schema         (:artifact/schema artifact)
-   :artifact/created-at     (:artifact/created-at artifact)})
+  (cond-> {:collet.artifact/version 1
+           :artifact/id             (str (:artifact/id artifact))
+           :artifact/run-id         (str (:artifact/run-id artifact))
+           :artifact/task-id        (str (:artifact/task-id artifact))
+           :artifact/kind           (:artifact/kind artifact)
+           :artifact/format         (:artifact/format artifact)
+           :artifact/version        (:artifact/version artifact)
+           :artifact/data-file      (artifact-data-file artifact)
+           :artifact/checksum       (:artifact/checksum artifact)
+           :artifact/bytes          (:artifact/bytes artifact)
+           :artifact/records        (:artifact/records artifact)
+           :artifact/schema         (:artifact/schema artifact)
+           :artifact/created-at     (:artifact/created-at artifact)}
+    (:artifact/max-row-bytes artifact) (assoc :artifact/max-row-bytes (:artifact/max-row-bytes artifact))
+    (:artifact/parts artifact) (assoc :artifact/parts (:artifact/parts artifact))))
 
 
 (defn- read-manifest
@@ -460,8 +346,14 @@
        :collet.error/artifact-corrupt
        "Artifact payload is missing."
        {:artifact/id (:artifact/id artifact) :path (str data-path)}))
-    (let [actual-checksum (sha256-file data-path)
-          actual-bytes    (Files/size data-path)]
+    (let [{actual-checksum :checksum actual-bytes :bytes}
+          (try (payload-stats (payload-files data-path artifact))
+               (catch NoSuchFileException e
+                 (throw (ex-info "Artifact payload is missing."
+                                 {:collet.error/type :collet.error/artifact-corrupt
+                                  :artifact/id       (:artifact/id artifact)
+                                  :path              (.getFile e)}
+                                 e))))]
       (when-not (= actual-checksum (:artifact/checksum artifact))
         (artifact-error!
          :collet.error/artifact-corrupt
@@ -482,9 +374,7 @@
 (defn- publish-directory!
   [^Path staging ^Path final]
   (Files/createDirectories (.getParent final) no-file-attributes)
-  (Files/move staging
-              final
-              (into-array StandardCopyOption [StandardCopyOption/ATOMIC_MOVE]))
+  (Files/move staging final (into-array StandardCopyOption [StandardCopyOption/ATOMIC_MOVE]))
   final)
 
 
@@ -503,35 +393,37 @@
 
 (defn- dataset-artifact
   [^Path artifact-dir run-id task-id source schema]
-  (let [schema      (arrow/normalize-schema schema)
+  (let [schema      (schema/normalize schema)
         artifact-id (random-uuid)
         created-at  (System/currentTimeMillis)
         staging     (stage-directory artifact-dir run-id task-id artifact-id)
         final       (artifact-directory artifact-dir run-id task-id artifact-id)
         ipc         (.resolve staging "physical.arrow")
         parquet     (.resolve staging "data.parquet")]
-    (try
-      (let [records (arrow->physical-ipc! (->path source) ipc schema)]
-        (write-parquet! ipc parquet)
-        (Files/deleteIfExists ipc)
-        (let [artifact {:artifact/id         artifact-id
-                        :artifact/run-id     run-id
-                        :artifact/task-id    task-id
-                        :artifact/kind       :dataset
-                        :artifact/format     :parquet
-                        :artifact/version    1
-                        :artifact/checksum   (sha256-file parquet)
-                        :artifact/schema     schema
-                        :artifact/records    records
-                        :artifact/bytes      (Files/size parquet)
-                        :artifact/created-at created-at}]
-          (write-manifest! staging artifact)
-          (validate-artifact! staging artifact)
-          (publish-directory! staging final)
-          artifact))
-      (catch Throwable error
-        (delete-tree! staging)
-        (throw error)))))
+    (stream/on-failure
+     #(stream/delete-tree! staging)
+     (fn []
+       (let [{:keys [records max-row-bytes] :as physical} (parquet/prepare-ipc! (->path source) ipc schema)
+             parts (write-payload! ipc parquet physical)
+             stats (payload-stats (map force-file! (payload-files parquet {:artifact/parts parts})))]
+         (Files/deleteIfExists ipc)
+         (let [artifact (cond-> {:artifact/id            artifact-id
+                                 :artifact/run-id        run-id
+                                 :artifact/task-id       task-id
+                                 :artifact/kind          :dataset
+                                 :artifact/format        :parquet
+                                 :artifact/version       (if parts 2 1)
+                                 :artifact/checksum      (:checksum stats)
+                                 :artifact/schema        schema
+                                 :artifact/records       records
+                                 :artifact/max-row-bytes max-row-bytes
+                                 :artifact/bytes         (:bytes stats)
+                                 :artifact/created-at    created-at}
+                          parts (assoc :artifact/parts parts))]
+           (write-manifest! staging artifact)
+           (validate-artifact! staging artifact)
+           (publish-directory! staging final)
+           artifact))))))
 
 
 (defn- scalar-artifact
@@ -561,7 +453,7 @@
         (publish-directory! staging final)
         artifact)
       (catch Throwable error
-        (delete-tree! staging)
+        (stream/delete-tree! staging)
         (throw error)))))
 
 
@@ -597,12 +489,21 @@
   "Delete published payload directories after their Store metadata is released."
   [artifact-dir artifacts]
   (doseq [artifact artifacts]
-    (delete-tree! (artifact-directory artifact-dir artifact))))
+    (stream/delete-tree! (artifact-directory artifact-dir artifact))))
+
+
+(defn delete-runs!
+  "Delete internal run payloads after their Store metadata has been removed."
+  [artifact-dir run-ids]
+  (doseq [id run-ids]
+    (when-not (uuid? id)
+      (throw (ex-info "Expected a run UUID." {:run-id id})))
+    (stream/delete-tree! (.resolve (->path artifact-dir) (str "runs/" id)))))
 
 
 (defn- read-scalar
   [artifact-dir artifact]
-  (let [directory (artifact-directory artifact-dir artifact)]
+  (let [^Path directory (artifact-directory artifact-dir artifact)]
     (validate-artifact! directory artifact)
     (let [envelope (read-edn-file (.resolve directory "value.edn")
                                   scalar-readers)]
@@ -622,34 +523,29 @@
           :version     (:collet.scalar/version envelope)})))))
 
 
-(defn- read-dataset
-  [artifact-dir artifact]
-  (let [directory  (artifact-directory artifact-dir artifact)
-        _ (validate-artifact! directory artifact)
-        data-path  (.resolve directory "data.parquet")
-        connection (DriverManager/getConnection "jdbc:duckdb:")
-        statement  (.createStatement connection)
-        result-set ^DuckDBResultSet
-                   (.executeQuery statement
-                                  (str "SELECT * FROM read_parquet(" (sql-literal data-path) ")"))
-        allocator  (RootAllocator.)
-        reader     (.arrowExportStream result-set allocator (int arrow-batch-size))
-        close!     (fn []
-                     (doseq [closeable [reader result-set statement connection allocator]]
-                       (try
-                         (.close ^AutoCloseable closeable)
-                         (catch Throwable _ nil))))]
-    (try
-      (arrow/reader->dataset-seq reader (:artifact/schema artifact) close!)
-      (catch Throwable error
-        (close!)
-        (throw error)))))
+(defn- open-part [data-path artifact]
+  ;; Exporting each wide part in one Arrow batch can accumulate native memory
+  ;; across readers. Aim for half the write target when scanning split artifacts.
+  (let [target     (if (:artifact/parts artifact) (quot stream/byte-target 2) stream/byte-target)
+        batch-size (if-let [width (:artifact/max-row-bytes artifact)]
+                     (max 1 (min stream/row-limit (quot target width)))
+                     1)]
+    (parquet/open-typed-batches data-path (:artifact/schema artifact) batch-size)))
 
 
 (defn read-artifact
   [artifact-dir artifact]
   (case (:artifact/kind artifact)
-    :dataset (read-dataset artifact-dir artifact)
+    :dataset (let [^Path directory (artifact-directory artifact-dir artifact)
+                   path            (.resolve directory "data.parquet")]
+               (validate-artifact! directory artifact)
+               ;; The cursor binds its scope on every pull, including later parts.
+               (letfn [(step [paths]
+                         (lazy-seq
+                          (when-let [s (seq paths)]
+                            (concat (open-part (first s) artifact) (step (rest s))))))]
+                 (stream/managed-view #(step (payload-files path artifact))
+                                      (stream/schema-meta {:rows-count (:artifact/records artifact)} (:artifact/schema artifact)))))
     :scalar (read-scalar artifact-dir artifact)
     (artifact-error!
      :collet.error/invalid-artifact

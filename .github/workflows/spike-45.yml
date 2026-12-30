@@ -33,7 +33,8 @@ permissions:
   contents: read
 
 env:
-  JAVA_VERSION: "25"
+  # Adoptium API SemVer for Temurin 25.0.5.1+2 (CVE-2026-114938).
+  JAVA_VERSION: "25.0.5+100000002.0.LTS"
 
 jobs:
   macos-functional:

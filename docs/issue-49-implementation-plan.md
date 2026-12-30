@@ -8,7 +8,7 @@
 ## Conclusion
 
 **The issue needs alignment before implementation starts.** Its architectural
-intent is sound and matches `COLLET_NEXT.md`, but the current codebase still has
+intent is sound and matches the [roadmap](https://github.com/velio-io/collet/issues/104), but the current codebase still has
 an in-memory, per-run scheduler and several required distributed-execution
 contracts are absent or conflict with prior semantics. Implementing only
 `WorkUnit`/`Attempt` entities would not satisfy the acceptance criteria safely.
@@ -428,7 +428,7 @@ The final suite must cover this matrix in addition to happy paths.
 | `collet-core/test/...` client/server integration fixture | Independent client contexts, shared artifact root, expiry/reclaim, and race acceptance tests. |
 | `collet-core/deps.edn` | Add only the Datalevin client/server/test dependency proven in Phase 0; update artifact contract only if a new public namespace is introduced. |
 | `collet-app/src/collet/main.clj`, `collet-cli/src/pod/collet/core.clj`, and their tests | Preserve default single-process run behavior and verify normal shutdown does not accidentally cancel shared work. |
-| `README.md`, `docs/development.md`, `docs/repl-workflow.md` only if command lifecycle changes, `COLLET_NEXT.md`, `collet-app/deploy.md`, and relevant CLI docs | Document pull execution, local/shared topology, capability/config resolver boundaries, lease behavior, failure/cleanup semantics, and no-reuse guarantees. |
+| `README.md`, `docs/development.md`, `docs/repl-workflow.md` only if command lifecycle changes, `collet-app/deploy.md`, and relevant CLI docs | Document pull execution, local/shared topology, capability/config resolver boundaries, lease behavior, failure/cleanup semantics, and no-reuse guarantees. |
 
 Do not create a new action module, put runtime coordination in `collet-actions`,
 or add an S3 backend in this issue.

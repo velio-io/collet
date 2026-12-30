@@ -4,6 +4,7 @@
    [clojure.java.io :as io]
    [collet.action :as action]
    [collet.arrow :as arrow]
+   [collet.stream :as stream]
    [collet.utils :as utils]
    [honey.sql :as sql]
    [next.jdbc :as jdbc]
@@ -12,9 +13,8 @@
    [next.jdbc.result-set :as rs]
    [tech.v3.dataset :as ds])
   (:import
-   [clojure.lang ILookup]
-   [java.io Closeable File Writer]
-   [java.util Arrays Locale]
+   [charred JSONWriter]
+   [java.util Locale]
    [java.sql Array Clob Connection ResultSet ResultSetMetaData SQLFeatureNotSupportedException Time Types]
    [java.time Duration LocalDate LocalDateTime LocalTime]))
 
@@ -57,23 +57,18 @@
 
 
 (defn append-row-to-file
-  "Append a row to a file as a JSON string."
-  [^Writer writer row]
-  (let [row-json ^String (charred/write-json-str row)]
-    (.write writer row-json)
-    (.write writer "\n")))
+  "Append one JSON line through the spill's buffered encoder."
+  [^JSONWriter writer row]
+  (.writeObject writer row)
+  (.write (.-w writer) "\n"))
 
 
 (defn ->rows-seq
-  "Convert a sequence of JSON strings to a lazy sequence of maps.
-   The cleanup function is called when the sequence is exhausted."
-  [xs mapper cleanup]
-  (lazy-seq
-   (let [row (first xs)]
-     (if row
-       (cons (-> row (charred/read-json :key-fn keyword) (mapper))
-             (->rows-seq (rest xs) mapper cleanup))
-       (do (cleanup) nil)))))
+  "Decode JSON lines lazily. The optional cleanup runs on exhaustion, error or close."
+  ([xs mapper]
+   (map #(mapper (charred/read-json % :key-fn keyword)) xs))
+  ([xs mapper cleanup]
+   (stream/managed-seq #(->rows-seq xs mapper) {} cleanup)))
 
 
 (defn convert-values
@@ -81,7 +76,7 @@
   [types row]
   (reduce-kv
    (fn [acc k v]
-     (let [k-type (get types k)
+     (let [k-type (when (some? v) (get types k))
            value  (condp = k-type
                     Types/DATE (LocalDate/parse v)
                     Types/TIME (LocalTime/parse v)
@@ -142,89 +137,57 @@
     (select-keys record row-keys)))
 
 
-(defprotocol PRecordHandler
-  (append [this record])
-  (flush-batch [this batch]))
+(defn- open-query-spill [batch]
+  (if-let [columns (arrow/get-columns batch)]
+    (arrow/open-spill! "jdbc-query-data" columns true)
+    (stream/open-spill! "jdbc-query-data"
+                        ".json"
+                        (charred/json-writer-fn {})
+                        (fn [writer rows] (run! #(append-row-to-file writer %) rows)))))
 
 
-(deftype BatchResult
-  [^Object/1 batch
-   ^boolean prefix-table?
-   ^:unsynchronized-mutable ^long size
-   ^:unsynchronized-mutable arrow?
-   ^:unsynchronized-mutable arrow-columns
-   ^:unsynchronized-mutable writer
-   ^:unsynchronized-mutable ^File file
-   ^:unsynchronized-mutable column-types]
-
-  PRecordHandler
-  (append [this record]
-    (when (nil? column-types)
-      (set! column-types (get-columns-types record prefix-table?)))
-    (aset batch size (record->map record))
-    (set! size (inc size))
-    ;; flush the batch if it's full
-    (when (= (alength batch) size)
-      (flush-batch this batch)))
-
-  (flush-batch [this batch-out]
-    ;; check if convertable to arrow
-    (when (nil? arrow?) ;; we completed the first batch
-      (if-let [batch-arrow-columns (arrow/get-columns batch-out)]
-        ;; arrow pathway
-        (do (set! arrow? true)
-            (set! arrow-columns batch-arrow-columns)
-            (set! file
-                  (doto (File/createTempFile "jdbc-query-data" ".arrow")
-                    (.deleteOnExit)))
-            (set! writer (collet.arrow/make-writer file arrow-columns)))
-        ;; json pathway
-        (do (set! arrow? false)
-            (set! file
-                  (doto (File/createTempFile "jdbc-query-data" ".json")
-                    (.deleteOnExit)))
-            (set! writer (io/writer file :append true)))))
-    ;; write to file (arrow or json) based on the previous check
-    (if arrow?
-      (collet.arrow/write writer batch-out)
-      (doseq [record batch-out]
-        (append-row-to-file writer record)))
-    ;; clear the batch
-    (set! size 0)
-    (^[Object/1 Object] Arrays/fill batch nil))
-
-  Closeable
-  (close [this]
-    (when (some? writer)
-      (flush-batch this (take size batch))
-      (.close ^Closeable writer)))
-
-  ILookup
-  (valAt [this k]
-    (.valAt this k nil))
-
-  (valAt [this k not-found]
-    (case k
-      :batch batch
-      :size size
-      :arrow? arrow?
-      :arrow-columns arrow-columns
-      :file file
-      :column-types column-types
-      not-found)))
+(defn- json-rows [file column-types dispose]
+  (let [mapper (if column-types (partial convert-values column-types) identity)]
+    (stream/managed-seq
+     (fn []
+       (stream/open-resources
+        (fn [own! close!]
+          (let [reader (own! (io/reader file))]
+            (with-meta (->rows-seq (line-seq reader) mapper) {:collet/close close!})))))
+     {:collet.arrow/skip-conversion? true}
+     dispose)))
 
 
-(defn ->batch-result
-  ^BatchResult [batch-size prefix-table?]
-  (->BatchResult
-   (object-array batch-size)
-   prefix-table?
-   0
-   nil
-   nil
-   nil
-   nil
-   nil))
+(defn- query-result [{:keys [file schema] :as result} column-types]
+  (if file
+    (let [dispose #(stream/delete-file! file)]
+      (if schema
+        (arrow/read-dataset file schema dispose)
+        (json-rows file column-types dispose)))
+    (with-meta (lazy-seq (seq result))
+               (if-let [columns (arrow/get-columns result)]
+                 (stream/declared-meta columns)
+                 {:collet.arrow/skip-conversion? true}))))
+
+
+(defn- collect-query [connection query opts preserve-types? prefix-table?]
+  (let [column-types (volatile! nil)
+        fetch-size   (:fetch-size opts)
+        limits       {:first-limit fetch-size :batch-limit (min fetch-size stream/row-limit) :eager? true}
+        read-rows    (fn [conn append init]
+                       (reduce (fn [rows record]
+                                 (when (.isInterrupted (Thread/currentThread))
+                                   (throw (InterruptedException. "JDBC query interrupted.")))
+                                 (when (and preserve-types? (nil? @column-types))
+                                   (vreset! column-types (get-columns-types record prefix-table?)))
+                                 (append rows (stream/detach-row (record->map record))))
+                               init
+                               (jdbc/plan conn query opts)))
+        consume      (fn [emit!]
+                       (stream/call-with-close
+                        (prep-connection connection)
+                        #(stream/buffered-rows! emit! limits (partial read-rows %))))]
+    (query-result (stream/collect! open-query-spill consume) @column-types)))
 
 
 (def query-params-spec
@@ -244,7 +207,7 @@
    [:options {:optional true} map?]
    [:prefix-table? {:optional true} :boolean]
    [:preserve-types? {:optional true} :boolean]
-   [:fetch-size {:optional true} :int]
+   [:fetch-size {:optional true} [:int {:min 1}]]
    [:timeout {:optional true} :int]
    [:concurrency {:optional true} :keyword]
    [:result-type {:optional true} :keyword]
@@ -252,11 +215,11 @@
 
 
 (defn make-query
-  "Execute a query and write the results to a temporary file.
-   Return a lazy sequence of maps representing the rows in the result set.
+  "Collect a query in memory, spilling to Arrow batches or lazy JSON rows.
+   Close file-backed results after use outside a task resource scope.
    The query can be a HoneySQL query or a plain SQL string (wrapped in the vector)."
-  {:malli/schema [:=> [:cat query-params-spec]
-                  [:sequential :any]]}
+  ;; Checking every element would consume a lazy file-backed result.
+  {:malli/schema [:=> [:cat query-params-spec] sequential?]}
   [{:keys [connection query options prefix-table? preserve-types?
            timeout concurrency result-type cursors fetch-size]
     :or   {options         {}
@@ -266,68 +229,67 @@
            concurrency     :read-only
            cursors         :close
            result-type     :forward-only}}]
-  (let [batch (->batch-result fetch-size prefix-table?)]
-    (with-open [conn ^Connection (prep-connection connection)]
-      (let [query-string (if (map? query)
-                           (sql/format query options)
-                           query)
-            options      (utils/assoc-some
-                          {:concurrency concurrency
-                           :result-type result-type
-                           :cursors     cursors
-                           :fetch-size  fetch-size
-                           :builder-fn  (if (not prefix-table?)
-                                          rs/as-unqualified-lower-maps
-                                          rs/as-lower-maps)}
-                          :timeout timeout)]
-        (->> (jdbc/plan conn query-string options)
-             (run! #(append batch %)))))
-
-    ;; cleanup batch resources
-    (.close batch)
-
-    (cond
-      ;; no files were written, return the result set as a sequence of maps
-      (nil? (:file batch))
-      (let [records (take (:size batch) (:batch batch))]
-        (if-let [columns (arrow/get-columns records)]
-          (with-meta records {:arrow-columns columns})
-          ;; Dynamic JSON values remain on the action's existing fallback path.
-          (with-meta records {:collet.arrow/skip-conversion? true})))
-
-      (:arrow? batch)
-      (collet.arrow/read-dataset (:file batch) (:arrow-columns batch))
-
-      :otherwise
-      (let [reader         (io/reader (:file batch))
-            lines          (line-seq reader)
-            row-mapping-fn (if preserve-types?
-                             (partial convert-values (:column-types batch))
-                             identity)
-            cleanup-fn     #(do (.close reader)
-                                (.delete ^File (:file batch)))]
-        ;; Do not reinterpret a deliberate JDBC JSON fallback as a core schema error.
-        (with-meta
-          (->rows-seq lines row-mapping-fn cleanup-fn)
-          {:collet.arrow/skip-conversion? true})))))
+  (when-not (pos-int? fetch-size)
+    (throw (ex-info "JDBC fetch size must be positive." {:fetch-size fetch-size})))
+  (let [sql-params (if (map? query) (sql/format query options) query)
+        opts       (utils/assoc-some
+                    {:concurrency concurrency
+                     :result-type result-type
+                     :cursors     cursors
+                     :fetch-size  fetch-size
+                     :builder-fn  (if prefix-table? rs/as-lower-maps rs/as-unqualified-lower-maps)}
+                    :timeout timeout)]
+    (collect-query connection sql-params opts preserve-types? prefix-table?)))
 
 
-(defmethod action/action-fn ::query
-  [_]
-  make-query)
+(action/defaction query
+  "Read SQL rows"
+  {::action/catalogue {:params-schema
+                       [:map
+                        [:connection
+                         [:or
+                          :string
+                          [:map
+                           [:dbtype {:optional true} :string]
+                           [:host {:optional true} :string]
+                           [:port {:optional true} :int]
+                           [:dbname {:optional true} :string]
+                           [:jdbc-url {:optional true} :string]
+                           [:user {:optional true} :string]
+                           [:password {:optional true} :string]
+                           [:auto-commit {:optional true} :boolean]]]]
+                        [:query [:or :map [:vector :any]]]
+                        [:options {:optional true} :map]
+                        [:prefix-table? {:optional true} :boolean]
+                        [:timeout {:optional true} :int]
+                        [:fetch-size {:optional true} [:int {:min 1}]]
+                        [:preserve-types? {:optional true} :boolean]
+                        [:concurrency {:optional true} :keyword]
+                        [:result-type {:optional true} :keyword]
+                        [:cursors {:optional true} :keyword]]
+                       :effects "database access; SQL may write"
+                       :notes
+                       "Queries and statements execute real SQL. Returning a bounded sample does not bound database work."
+                       :example
+                       {:name      :query
+                        :selectors {db [:config :database]}
+                        :params    {:connection db :query ["SELECT * FROM orders LIMIT 20"]}}}}
+  [params]
+  (make-query params))
 
 
 (defn expand-datasets
+  "Expand HoneySQL map values lazily. Consume the rows in a resource
+  scope when formatting may stop before exhausting a reader."
   [query-map]
-  (into {}
-        (map (fn [[key value]]
-               (let [value' (cond
-                              (ds/dataset? value) (ds/rows value)
-                              (utils/ds-seq? value) (mapcat ds/rows value)
-                              (map? value) (expand-datasets value)
-                              :otherwise value)]
-                 [key value'])))
-        query-map))
+  (update-vals query-map
+               (fn [value]
+                 (let [value (stream/writer-input value)]
+                   (cond
+                     (ds/dataset? value) (ds/rows value)
+                     (utils/ds-seq? value) (stream/rows (stream/open-cursor value))
+                     (map? value) (expand-datasets value)
+                     :else value)))))
 
 
 (def execute-params-spec
@@ -358,8 +320,8 @@
            prefix-table? true}}]
   (with-open [conn ^Connection (prep-connection connection)]
     (let [query-string (if (map? statement)
-                         (-> (expand-datasets statement)
-                             (sql/format options))
+                         (stream/with-resources
+                          (sql/format (expand-datasets statement) options))
                          statement)
           options      (utils/assoc-some
                         {:builder-fn (if (not prefix-table?)
@@ -369,6 +331,35 @@
       (jdbc/execute! conn query-string options))))
 
 
-(defmethod action/action-fn ::execute
-  [_]
-  execute-statement)
+(action/defaction execute
+  "Execute a SQL statement or HoneySQL map"
+  {::action/catalogue {:params-schema
+                       [:map
+                        [:connection
+                         [:or
+                          :string
+                          [:map
+                           [:dbtype {:optional true} :string]
+                           [:host {:optional true} :string]
+                           [:port {:optional true} :int]
+                           [:dbname {:optional true} :string]
+                           [:jdbc-url {:optional true} :string]
+                           [:user {:optional true} :string]
+                           [:password {:optional true} :string]
+                           [:auto-commit {:optional true} :boolean]]]]
+                        [:statement [:or :map [:vector :any]]]
+                        [:options {:optional true} :map]
+                        [:prefix-table? {:optional true} :boolean]
+                        [:timeout {:optional true} :int]]
+                       :effects "database access; SQL may write"
+                       :notes
+                       "Queries and statements execute real SQL. Returning a bounded sample does not bound database work."
+                       :example
+                       {:name :execute
+                        :selectors {db [:config :database]}
+                        :params
+                        {:connection db
+                         :statement
+                         ["INSERT INTO totals(day, currency, total) VALUES (?, ?, ?)" "2026-01-01" "EUR" 10]}}}}
+  [params]
+  (execute-statement params))

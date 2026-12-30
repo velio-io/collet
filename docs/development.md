@@ -5,12 +5,17 @@ Collet is a Clojure CLI workspace resolved by Kmono 4.12.3. Shared root-only
 live in `test-fixtures/`, and each public or deployable package declares its
 artifact contract in its own `deps.edn` under `:collet/artifact`.
 
+For actions that read, transform or write datasets, see the
+[batch streaming developer guide](batch-streaming.md). It covers cursor
+lifetimes, schema propagation, memory budgets and cross-package tests.
+
 ## Prerequisites
 
 - JDK 25 or newer. CI runs on JDK 25. Java 25 is the new minimum supported
   version, which is a compatibility break from previous releases.
 - Clojure CLI.
 - Babashka.
+- Node.js 22 and npm for the bundled Workbench in `collet-app`.
 - zprint is pinned by the repository and runs through `bb fmt:check` and
   `bb fmt:fix`; no standalone formatter installation is required.
 - `clj-paren-repair` for the agent Clojure workflow.
@@ -21,6 +26,11 @@ artifact contract in its own `deps.edn` under `:collet/artifact`.
 
 The workspace pins Kmono and its CLI to 4.12.3, Kaven to 1.0.0, and
 `tools.build` to 0.10.14.
+
+The root `:dev` alias loads the patched LLM SDK from a pinned GitHub commit.
+Run `bb dev:llm-sdk` to prepare the local Maven snapshot before LLM package
+tests, Workbench catalogue generation, or artifact builds that use the LLM
+package. See [the SDK release gate](./llm-and-sparql.md#sdk-development-dependency).
 
 ## Source and published dependencies
 
@@ -36,6 +46,13 @@ Do not edit generated POMs or introduce internal Maven pins into source `deps.ed
 files. Versions are derived from package tags; there is no source version file,
 manual version-bump command, or supported `bb version` task.
 
+A genuinely new package may declare `:initial-release? true` in its artifact
+contract to use the workspace bootstrap version before its first tag exists.
+Add `:initial-version "0.3.0"` to start at another version.
+Once tagged, ordinary Kmono version resolution takes precedence. An untagged
+existing package without this declaration remains an error. This declaration
+does not create a tag or publish an artifact.
+
 ## Repository commands
 
 Run build, workspace, verification, and release commands from the repository root:
@@ -50,6 +67,7 @@ Run build, workspace, verification, and release commands from the repository roo
 | `bb test:integration` | Builds app/CLI outputs, then runs only integration tests in integration-bearing packages; Docker is required. |
 | `bb test` | Runs the complete unit and integration suite; Docker is intentionally required. |
 | `bb test:module <module>` | Runs one package's complete `:test` alias in its own JVM; Docker may be required. Cognitect test-runner options may follow the module. |
+| `bb workbench:prepare` | Writes generated action catalogues and the compatibility manifest under the ignored `target/workbench-knowledge/`. Run before source startup and regenerate and restart after action metadata or package versions change. |
 | `bb build [module]` | Builds one package and its dependencies, or every package, in dependency order. |
 | `bb install [module]` | Installs one publishable package and its dependencies, or all publishable packages, into the local Maven repository. |
 | `bb verify` | Builds artifacts and checks their public POM coordinates/internal dependency versions, namespace entries, executable entrypoints, CLI archive layout/modes, and Vega golden output. |
@@ -60,6 +78,20 @@ Package selectors are directory names such as `collet-core`,
 `collet-action-http`, `collet-actions`, `collet-app`, and `collet-cli`. Package-local
 `clojure -M:test` remains useful while developing one module; the table above is the
 supported repository orchestration contract.
+
+`action/defaction` accepts the same declaration as `defn` and registers the
+function under its qualified name as a keyword. Supply `::action/type` in the
+attribute map to use a different action type. Use `::action/multifn` for a
+lifecycle hook such as `action/prep`. With `::action/factory? true`, the
+function receives the action spec and returns the runtime handler.
+
+The build reads the function Var's docstring, Malli schema, and
+`::action/catalogue` metadata in the package's `:catalogue-namespaces`.
+Registrations with `::action/catalogue` supply one entry per action type.
+The macro preserves literal catalogue maps as EDN data. Use an expression
+such as `(assoc {...} :params-schema schema)` to compute a catalogue map.
+The generator adds the action type to each example and writes the catalogue
+resources for the package and Workbench JARs.
 
 Always invoke the formatter through `bb fmt:check` or `bb fmt:fix`. This uses
 the pinned Clojure formatter even on macOS, where `/usr/bin/zprint` is an
@@ -155,6 +187,9 @@ For a major release, putting `!` before the colon is the clearest title form:
 present in the final squash commit message; it is not inferred from the pull request
 description.
 
+Below `1.0.0`, a breaking change produces a minor release instead, so `0.2.8`
+becomes `0.3.0`.
+
 When several release-producing commits have accumulated since a package's latest
 tag, the highest change wins. Starting from `1.2.3`, a `fix:` followed by a `feat:`
 produces `1.3.0`; adding any `!` or `BREAKING CHANGE:` commit produces `2.0.0`.
@@ -171,6 +206,31 @@ The first modular release is the exception: when no Kmono package tags exist, ev
 package is bootstrapped at `0.2.8`. Title-based increments apply after those initial
 package tags have been created. Always run `bb release:plan` before merging or
 releasing to confirm the exact affected packages and versions.
+
+## How task outputs are published
+
+A task output that another task needs, or that is marked `:keep-state`, is saved
+as an artifact. The order matters:
+
+1. Write the payload to a staging directory on the same filesystem as the final
+   one.
+2. Force it to disk, calculate its checksum and counts, then write the manifest
+   and validate both.
+3. Move the directory to its final place in one atomic step.
+4. Complete the task in the Store, which saves the reference to the artifact.
+
+Only the saved reference makes an output visible to other tasks. A crash before
+step 3 can leave staging files. A crash between steps 3 and 4 can leave a
+finished artifact that nothing refers to. Neither can be read by a pipeline.
+Cleaning them up is tracked in
+[#53](https://github.com/velio-io/collet/issues/53).
+
+When a run ends, the Store releases its artifacts first and the files are deleted
+afterwards. Artifacts marked `:keep-state` stay until their Context closes. Files
+that a pipeline writes to its own destination are never cleaned up.
+
+A retry can run an action again. Actions that change another system must be safe
+to repeat.
 
 ## Changing a package
 

@@ -3,6 +3,9 @@
    [clojure.test :refer [deftest is testing]]
    [collet.arrow :as arrow]
    [collet.artifact :as sut]
+   [collet.parquet :as parquet]
+   [collet.schema :as schema]
+   [collet.stream :as stream]
    [tech.v3.dataset :as ds])
   (:import
    [clojure.lang ExceptionInfo]
@@ -102,6 +105,101 @@
                    (is (= :collet.error/ambiguous-data-layout
                           (:collet.error/type
                            (exception-data #(sut/data-layout root))))))))
+
+
+(deftest closing-a-cursor-releases-the-current-parquet-part
+  (let [events   (atom [])
+        anchors  (atom [])
+        artifact {:artifact/kind :dataset :artifact/parts 3}]
+    (with-redefs [sut/validate-artifact! (constantly nil)
+                  sut/open-part          (fn [^Path path _]
+                                           (let [id              (str (.getFileName path))
+                                                 [anchor close!] (stream/owned #(swap! events conj [:close id]))]
+                                             (swap! anchors conj anchor)
+                                             (swap! events conj [:open id])
+                                             (lazy-seq (cons id (lazy-seq (close!) nil)))))]
+      (stream/with-resources
+       (let [handle (sut/read-artifact "." artifact)]
+         (stream/with-cursor [cur handle]
+           (is (= "0.parquet" (.next ^java.util.Iterator cur)))
+           (is (= "1.parquet" (.next ^java.util.Iterator cur))))
+         (is (= [[:open "0.parquet"] [:close "0.parquet"] [:open "1.parquet"] [:close "1.parquet"]] @events))
+         (is (= 2 (count @anchors))))))))
+
+
+(deftest parquet-entry-points-belong-to-the-format-adapter
+  (is (not-any? (ns-publics 'collet.artifact)
+                '[default-parquet-batch-size check-parquet-batch-size!
+                  arrow-ipc->parquet! read-parquet-dataset open-parquet-batches]))
+  (is (= 256 parquet/default-batch-size))
+  (is (thrown? ExceptionInfo (parquet/check-batch-size! 0))))
+
+
+(deftest failed-physical-write-releases-both-ends-before-aborting-publication
+  (with-temp-dir
+   [directory]
+   (let [events      (atom [])
+         primary     (ex-info "physical write" {})
+         read-close  (ex-info "reader close" {})
+         write-close (ex-info "writer close" {})
+         columns     {:version 1 :fields [{:key :id :name "id" :type :int64}]}
+         staging     (atom nil)]
+     (with-redefs [arrow/read-arrow-record-batches
+                   (fn [_ _]
+                     (with-meta [[{:id 1}] [{:id 2}]]
+                                {:collet/close #(do (swap! events conj :reader) (throw read-close))}))
+                   arrow/make-writer
+                   (fn [^Path path _]
+                     (reset! staging (.getParent path))
+                     (reify
+                      arrow/PWriter
+                      (write [_ _] (swap! events conj :write) (throw primary))
+
+                      java.io.Closeable
+                      (close [_] (swap! events conj :writer) (throw write-close))))]
+       (is (identical? primary
+                       (try (sut/publish-output! directory
+                                                 (random-uuid)
+                                                 (random-uuid)
+                                                 {:output/kind   :dataset
+                                                  :output/file   (.resolve directory "source.arrow")
+                                                  :output/schema columns})
+                            (catch Throwable t t))))
+       (is (= [:write :reader :writer] @events))
+       (is (= [read-close write-close] (vec (.getSuppressed ^Throwable primary))))
+       (is (not (Files/exists ^Path @staging no-link-options)))
+       (is (not (Files/exists (.resolve directory "runs") no-link-options)))))))
+
+
+(deftest multipart-payload-preserves-logical-rows-and-rejects-corruption
+  (with-temp-dir
+   [directory]
+   (let [source  (.resolve directory "source.arrow")
+         columns (schema/normalize {:version 1
+                                    :fields  [{:key :logical/id :name "item_id" :type :int64}
+                                              {:key :when :name "event_ns" :type :epoch-nanoseconds :timezone "UTC"}]})
+         rows    (mapv (fn [id] {:logical/id id :when (Instant/ofEpochSecond 0 (+ 123 id))}) (range 6))]
+     (with-open [writer ^java.io.Closeable (arrow/make-writer source columns)]
+       (run! #(arrow/write writer %) (partitionv-all 2 rows)))
+     (let [artifact (with-redefs [stream/byte-target 128]
+                      (:artifact (sut/publish-output! directory
+                                                      (random-uuid)
+                                                      (random-uuid)
+                                                      {:output/kind :dataset :output/file source :output/schema columns})))
+           root     (artifact-directory directory artifact)
+           part     (.resolve root "data.parquet/1.parquet")
+           read!    #(sut/read-artifact directory artifact)]
+       (is (= [2 3 6] ((juxt :artifact/version :artifact/parts :artifact/records) artifact)))
+       (is (= columns (:artifact/schema artifact)))
+       (stream/with-resources
+        (let [view (read!)]
+          (is (= columns (stream/schema view)))
+          (is (= rows (vec (stream/rows view))))
+          (is (= rows (vec (stream/rows view))))))
+       (spit (str part) "corrupt")
+       (is (= :collet.error/artifact-corrupt (:collet.error/type (exception-data read!))))
+       (Files/delete part)
+       (is (= :collet.error/artifact-corrupt (:collet.error/type (exception-data read!))))))))
 
 
 (deftest scalar-artifacts-are-strict-versioned-edn
@@ -243,7 +341,7 @@
 
 
 (def ^:private extended-schema
-  (arrow/normalize-schema
+  (schema/normalize
    {:version 1
     :fields  [{:key    :address
                :name   "address"

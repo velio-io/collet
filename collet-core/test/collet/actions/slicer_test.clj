@@ -2,10 +2,13 @@
   (:require
    [clojure.java.io :as io]
    [clojure.test :refer :all]
+   [collet.actions.join :as join]
    [collet.actions.slicer :as sut]
    [collet.arrow :as collet.arrow]
    [collet.core :as collet]
+   [collet.schema :as schema]
    [collet.store.datalevin :as datalevin]
+   [collet.stream :as stream]
    [collet.test-fixtures :as tf]
    [collet.utils :as utils]
    [tech.v3.dataset :as ds])
@@ -226,10 +229,10 @@
               {:id 2 :name "Jane" :user {:id 2} :city "Lakeside"}
               {:id 3 :name "Jack" :user {:id 3} :city "Springfield"}
               {:id 4 :name "Jill"}]
-             (ds/rows result)))
+             (mapcat ds/rows result)))
       (is (= [:id :name :user :city]
-             (ds/column-names result)))
-      (is (= 4 (ds/row-count result)))
+             (ds/column-names (first result))))
+      (is (= 4 (reduce + (map ds/row-count result))))
 
       (io/delete-file "tmp/slicer-joining-arrow-test.arrow")))
 
@@ -387,19 +390,14 @@
                      :apply    [[:select
                                  {:columns [:id :city]
                                   :rows    [1 2]}]]})]
-      (is (= 2 (ds/row-count (first result))))
+      (is (= [2 0] (mapv ds/row-count result)))
       (is (= [:id :city]
              (ds/column-names (first result))))
       (is (= [{:id 2 :city "Lakeside"}
               {:id 3 :city "Roanoke"}]
              (->> (ds/rows (first result))
                   (map #(update % :city str))))
-          "first dataset")
-      (is (= [{:id 9 :city "Florence"}
-              {:id 10 :city "Florence"}]
-             (->> (ds/rows (second result))
-                  (map #(update % :city str))))
-          "second dataset")
+          "positions count across the whole input")
       (io/delete-file "tmp/slicer-selecting-arrow-test.arrow")))
 
   (testing "multiple transformations"
@@ -728,3 +726,764 @@
              {:user-id 3 :pulls-count 1 :year-month "2025-1"}
              {:user-id 3 :pulls-count 2 :year-month "2025-2"}}
            (-> (:monthly-prs-by-member pipeline) (ds/rows) set)))))
+
+
+(deftest mapped-columns-retain-only-untouched-types
+  (let [schema (schema/normalize {:version 1 :fields [{:key :id :name "id" :type :int32} {:key :label :name "label" :type :string}]})
+        data   (ds/->dataset {:id [1 2] :label [nil nil]} {:parser-fn {:id :int32 :label :string}})
+        empty  (ds/select-rows data [])
+        steps  [[:map {:with (fn [{:keys [id]}] {:total (* 3 id)})}]
+                [:select {:columns [:total :label :id]}]]]
+    (doseq [input [(with-meta [empty data] (assoc (stream/declared-meta schema) :ds-seq true))
+                   (mapv #(vary-meta % assoc :collet.schema/schema schema) [empty data])
+                   (vary-meta data assoc :collet.schema/schema schema)]]
+      (let [result (sut/prep-dataset {:sequence input :apply steps})]
+        (stream/with-cursor [cur result]
+          (let [{:keys [columns batches]} (collet.arrow/batch-input cur)]
+            (is (= [[:total :int64] [:label :string] [:id :int32]] (mapv (juxt :key :type) (:fields columns))))
+            (is (= [3 6] (mapcat :total batches)))))))))
+
+
+(deftest mapped-schema-lookahead-does-not-prefetch-a-chunk-of-batches
+  (let [seen   (atom 0)
+        input  (stream/view (fn []
+                              (iteration (fn [id] (when (< id 420) id))
+                                         :initk 0
+                                         :kf inc
+                                         :vf #(ds/->dataset {:id [%]})))
+                            (stream/declared-meta {:version 1 :fields [{:key :id :name "id" :type :int64}]}))
+        mapped (sut/do-map-with input {:with (fn [{:keys [id]}] (swap! seen inc) {:total (* 3 id)})})]
+    (stream/with-cursor [cur mapped]
+      (let [{:keys [batches]} (collet.arrow/batch-input cur)]
+        ;; Two hundred sampled rows and at most one pending row.
+        (is (<= @seen 201))
+        (is (= (map #(* 3 %) (range 420)) (mapcat :total batches)))))
+    (is (= 420 @seen))))
+
+
+(defn- staged-join [left right & [options]]
+  (sut/prep-dataset {:sequence left
+                     :apply    [[:join (merge {:with right :source :id :target :id} options)]]}))
+
+
+(deftest flatten-preserves-deferred-source-columns
+  (stream/with-resources
+   (doseq [xs [[] ["x" "y"]]]
+     (let [batch (ds/->dataset {:id [1] :tags [(tf/single-use-input xs)]})
+           rows  (vec (stream/rows (sut/do-flatten [batch] {:by {:tag [:tags]}})))]
+       (is (= (if (seq xs) xs [nil]) (mapv :tag rows)))
+       (dotimes [_ 2]
+         (is (= (repeat (max 1 (count xs)) xs) (mapv #(vec (:tags %)) rows))))))))
+
+
+(deftest join-replays-deferred-key-and-value-columns
+  (stream/with-resources
+   (let [events (atom [])
+         side   (fn [x]
+                  (stream/view (tf/tracked-reader events
+                                                  [(ds/->dataset {:id   [(tf/single-use-input [1 2])]
+                                                                  :tags [(tf/single-use-input [x])]})])
+                               {}))
+         joined (staged-join (side "left") (side "right"))]
+     (dotimes [_ 2]
+       (is (= [[[1 2] ["left"] ["right"]]]
+              (mapv (juxt :id :tags :right.tags) (stream/rows joined)))))
+     (is (= [:open :read :close :open :read :close] @events)))))
+
+
+(defn- join-source [events side location metadata batches]
+  (stream/managed-view
+   (fn []
+     (swap! events conj [side :open])
+     (with-meta (if (= location :batch)
+                  (assoc batches 0 (vary-meta (first batches) merge metadata))
+                  batches)
+                (cond-> {:collet/close #(swap! events conj [side :close])}
+                  (= location :reader) (merge metadata))))
+   (if (= location :handle) metadata {})
+   #(swap! events conj [side :dispose])))
+
+
+(def ^:private staged-events [[:left :open] [:left :close] [:right :open] [:right :close]])
+
+
+(deftest join-discovers-both-schemas-and-replays-only-the-stage
+  (let [left-meta  (stream/schema-meta {}
+                                       {:version 1
+                                        :fields  [{:key :id :name "label" :type :int32}
+                                                  {:key :label :name "original" :type :string}]})
+        right-meta (stream/declared-meta {:version 1
+                                          :fields  [{:key :id :name "external" :type :int32 :nullable? false}
+                                                    {:key :label :name "value" :type :string :nullable? false}]})
+        expected   [{:key :id :name "label" :type :int32}
+                    {:key :label :name "original" :type :string}
+                    {:key :right.id :name "right.id" :type :int32 :nullable? true}
+                    {:key :right.label :name "right.label" :type :string :nullable? true}]]
+    (doseq [[l r] [[:handle :handle] [:reader :batch] [:batch :reader]]]
+      (stream/with-resources
+       (let [events (atom [])
+             left   (join-source events
+                                 :left
+                                 l
+                                 left-meta
+                                 [(ds/->dataset {:id [] :label []})
+                                  (ds/->dataset {:id [2 1] :label ["B" "A"]})])
+             right  (join-source events
+                                 :right
+                                 r
+                                 right-meta
+                                 [(ds/->dataset {:external [1] :value ["a"]})
+                                  (ds/->dataset {:external [1] :value ["b"]})])
+             output (staged-join left right)]
+         (is (= staged-events @events))
+         (is (= expected (:fields (schema/complete (stream/schema output)))))
+         (is (not (stream/physical? output)))
+         (dotimes [_ 2]
+           (let [[batch] (vec output)]
+             (is (= expected (:fields (stream/schema batch))))
+             (is (not (stream/physical? batch)))
+             (is (= (mapv :key expected) (ds/column-names batch)))
+             (is (= [[2 "B" nil nil] [1 "A" 1 "a"] [1 "A" 1 "b"]] (vec (ds/rowvecs batch))))))
+         (stream/close! output)
+         (is (thrown-with-msg? Exception #"closed" (seq output)))
+         (is (= staged-events @events)))))))
+
+
+(deftest joined-empty-readers-and-partial-fields
+  (let [metadata (stream/schema-meta {} {:version 1 :fields [{:key :id :name "id" :type :int32}]})
+        data     (ds/->dataset {:id [1]})]
+    (doseq [empty-side [:left :right]]
+      (stream/with-resources
+       (let [events (atom [])
+             source #(join-source events % :reader metadata (if (= empty-side %) [] [data]))
+             result (staged-join (source :left) (source :right))]
+         (is (= staged-events @events))
+         (is (= [:id :right.id] (mapv :key (:fields (schema/complete (stream/schema result))))))
+         (is (= (if (= empty-side :left) [] [[1 nil]]) (vec (mapcat ds/rowvecs result)))))))
+    (stream/with-resources
+     (let [result (staged-join (with-meta [data] metadata)
+                               [data (ds/->dataset {:id [1] :extra ["late"]})])]
+       (is (nil? (schema/complete (stream/schema result))))
+       (is (= [{:key :id :name "id" :type :int32} {:key :right.id} {:key :extra}]
+              (:fields (stream/schema result))))
+       (is (= [[1 1 nil] [1 1 "late"]] (vec (mapcat ds/rowvecs result))))))))
+
+
+(deftest joined-names-and-types-remain-unambiguous
+  (stream/with-resources
+   (let [typed  (fn [fields row]
+                  (with-meta [(ds/->dataset [row])]
+                             (stream/schema-meta {} {:version 1 :fields fields})))
+         left   (typed [{:key :app/id :name "source" :type :int32}
+                        {:key :right.app/id :name "existing" :type :string}]
+                       {:app/id 1 :right.app/id "kept"})
+         right  (typed [{:key :app/id :name "id" :type :int32}
+                        {:key :other :name "source" :type :string}]
+                       {:app/id 1 :other "new"})
+         result (staged-join left right {:source :app/id :target :app/id})
+         fields (:fields (schema/normalize (stream/schema result)))]
+     (is (= [:app/id :right.app/id :right.right.app/id :other] (mapv :key fields)))
+     (is (= ["source" "existing" "right.right.app/id" "right.source"] (mapv :name fields)))
+     (is (= [[1 "kept" 1 "new"]] (vec (mapcat ds/rowvecs result)))))))
+
+
+(deftest joined-hints-reserve-physical-names-before-writer-inference
+  (stream/with-resources
+   (let [typed (with-meta [(ds/->dataset {:id [1]})]
+                          (stream/schema-meta {} {:version 1 :fields [{:key :id :name "external" :type :int32}]}))
+         plain [(ds/->dataset {:external [1]})]]
+     (doseq [[left right source target] [[typed plain :id :external] [plain typed :external :id]]]
+       (let [result (staged-join left right {:source source :target target})]
+         (is (nil? (schema/complete (stream/schema result))))
+         (stream/with-cursor [cur result]
+           (let [{:keys [columns batches]} (collet.arrow/batch-input cur)]
+             (is (= ["external" "right.external"] (mapv :name (:fields columns))))
+             (is (= [source target] (mapv :key (:fields columns))))
+             (is (= [[1 1]] (vec (mapcat ds/rowvecs batches)))))))))))
+
+
+(deftest join-keeps-mapped-hints-without-freezing-a-sample
+  (stream/with-resources
+   (let [fields [{:key :id :name "id" :type :int32} {:key :note :name "note" :type :string}]
+         source (with-meta [(ds/->dataset {:id (range 201) :note (repeat 201 nil)})
+                            (ds/->dataset {:id [201] :note [nil]})]
+                           (stream/schema-meta {} {:version 1 :fields fields}))
+         mapped (sut/do-map-with source {:with #(if (= 201 (:id %)) {:late "last"} {})})
+         result (staged-join mapped [{:id 201}])]
+     (is (nil? (schema/complete (stream/schema result))))
+     (is (= (conj fields {:key :late} {:key :right.id}) (:fields (stream/schema result))))
+     (is (= "last" (:late (last (stream/rows result))))))))
+
+
+(deftest join-classifies-untagged-inputs-once
+  (stream/with-resources
+   (let [opens  (atom [])
+         source (fn [side]
+                  (let [read! #(do (swap! opens conj side)
+                                   [(ds/->dataset [{:user {:id 1}}])])]
+                    (reify
+                     clojure.lang.Sequential
+                     clojure.lang.Seqable
+                     (seq [_] (seq (read!)))
+
+                     Iterable
+                     (iterator [_] (.iterator ^Iterable (read!))))))
+         result (staged-join (source :left) (source :right) {:source [:user :id] :target [:user :id]})]
+     (is (= [{:user {:id 1} :right.user {:id 1}}] (vec (stream/rows result))))
+     (is (= {:left 1 :right 1} (frequencies @opens))))))
+
+
+(deftest closing-join-revokes-pending-batches-before-deleting-storage
+  (stream/with-resources
+   (let [data    [(ds/->dataset {:id [1 2]})]
+         result  (staged-join data data)
+         connect @#'join/connection
+         opened  (atom [])]
+     (with-redefs [join/connection (fn [dir]
+                                     (let [db (connect dir)]
+                                       (swap! opened conj [dir db])
+                                       db))]
+       (let [a (stream/open-cursor result)
+             b (stream/open-cursor result)]
+         (is (.hasNext a))
+         (is (.hasNext b))
+         (is (= 2 (count @opened)))
+         (stream/close! result)
+         (is (every? (fn [[dir db]]
+                       (and (.isClosed ^java.sql.Connection db)
+                            (not (.exists ^java.io.File dir))))
+                     @opened))
+         (is (false? (.hasNext a)))
+         (is (false? (.hasNext b)))
+         (is (thrown-with-msg? Exception #"Join handle is closed" (stream/open-cursor result))))))))
+
+
+(deftest joined-readers-close-independently-on-early-exit
+  (stream/with-resources
+   (let [data        [(ds/->dataset {:id [1 2 3]})]
+         result      (staged-join data data)
+         connections (atom [])
+         connect     @#'join/connection
+         closed?     #(.isClosed ^java.sql.Connection %)]
+     (with-redefs [stream/row-limit 1
+                   join/connection
+                   (fn [dir]
+                     (let [c (connect dir)]
+                       (swap! connections conj c)
+                       c))]
+       (stream/with-cursor [sibling result]
+         (is (= 1 (-> sibling seq first :id first)))
+         (is (= 1 (reduce (fn [_ batch] (reduced (first (:id batch)))) nil result)))
+         (is (= [false true] (mapv closed? @connections)))
+         (is (= [2 3] (mapv :id (stream/rows sibling)))))
+       (is (every? closed? @connections))
+       (is (= [1 2 3] (mapv :id (stream/rows result))))))))
+
+
+(deftest strict-dataset-join-keeps-logical-columns
+  (let [columns {:version 1
+                 :fields  [{:key :id :name "id" :type :string}
+                           {:key :note :name "note" :type :string}]}
+        data    (vary-meta (ds/->dataset {:id ["a"] :note [nil]}) stream/schema-meta columns)
+        result  (staged-join data data {:strict {:source-hash :id :target-hash :id}})]
+    (is (ds/dataset? result))
+    (is (= [:id :note :right.id :right.note] (ds/column-names result)))
+    (is (= (ds/column-names result) (map :key (:fields (stream/schema result)))))
+    (is (= [["a" nil "a" nil]] (vec (ds/rowvecs result))))))
+
+
+(deftest strict-join-releases-readers-before-failure-reaches-the-caller
+  (let [a      {:id "A" :hash "1"}
+        b      {:id "B" :hash "2"}
+        strict {:source-hash :hash :target-hash :hash}]
+    (doseq [[left right message] [[[a a] [a b] #"Duplicate identity"]
+                                  [[a b] [a a] #"Duplicate identity"]
+                                  [[a b] [a] #"different identities"]
+                                  [[a b] [a (assoc b :hash "3")] #"Content hashes differ"]
+                                  [[a b] [a (dissoc b :id)] #"missing"]
+                                  [[a b] [a (assoc b :hash " ")] #"missing"]
+                                  [[a (assoc b :id "")] [a b] #"missing"]]]
+      (stream/with-resources
+       (let [events (atom [])
+             writes (atom 0)
+             source #(join-source events %1 :reader {} (mapv (fn [row] (ds/->dataset [row])) %2))
+             lhs    (source :left left)
+             rhs    (source :right right)]
+         (is (thrown-with-msg? Exception
+                               message
+                               (run! (fn [_] (swap! writes inc))
+                                     (staged-join lhs rhs {:strict strict}))))
+         (is (zero? @writes))
+         (is (= (if (= "" (:id (last left))) (take 2 staged-events) staged-events) @events))
+         (is (= 2 (count lhs)) "The borrowed source is still usable"))))))
+
+
+(defn- partitioned [input n]
+  (sut/prep-dataset {:sequence input :apply [[:partition {:size n :as :group}]]}))
+
+
+(defn- group-ids [batch]
+  (mapv :id (first (:group batch))))
+
+
+(def partition-input-schema
+  {:version 1
+   :fields  [{:key :id :name "id" :type :int32}
+             {:key :label :name "label" :type :string}]})
+
+
+(defn- group-fields [output]
+  (get-in (stream/schema output) [:fields 0 :element :fields]))
+
+
+(deftest partition-replays-single-use-list-cells
+  (doseq [lazy? [false true]]
+    (stream/with-resources
+     (let [opens  (atom 0)
+           values (mapv str (range 401))
+           it     (.iterator ^Iterable values)
+           once   (eduction (map identity)
+                            (reify
+                             Iterable
+                             (iterator [_] (swap! opens inc) it)))
+           batch  (ds/->dataset {:tags [once]})
+           groups (partitioned (if lazy? [batch] batch) 1)
+           result (if lazy? (first groups) groups)]
+       (is (= values (vec (:tags (first (first (:group result)))))))
+       (is (= 1 @opens))))))
+
+
+(deftest partition-retains-order-and-partial-batches
+  (let [input  (with-meta [(ds/->dataset [{:id 1}])
+                           (ds/->dataset [{:id 2} {:id 3} {:id 4}])]
+                          {:ds-seq true})
+        result (sut/prep-dataset {:sequence input :apply [[:partition {:size 3}]]})]
+    (stream/with-cursor [cur result]
+      (is (= :struct (get-in (stream/schema cur) [:fields 0 :element :type])))
+      (is (= [[1 2 3] [4]] (mapv #(mapv :id (first (:items %))) cur))))
+    (is (nil? (stream/schema result)))
+    (is (nil? (:rows-count (meta result))))
+    (is (zero? (ds/row-count (sut/prep-dataset {:sequence [] :apply [[:partition {:size 1}]]}))))
+    (let [single (partitioned (ds/->dataset {:id [1 2 3]}) 2)]
+      (is (ds/dataset? single))
+      (is (= [[1 2] [3]] (mapv #(mapv :id %) (:group single)))))))
+
+
+(deftest partition-discovers-fields-on-one-traversal
+  (doseq [location [:handle :reader :batch]]
+    (testing (name location)
+      (stream/with-resources
+       (let [events (atom [])
+             typed  #(stream/schema-meta % partition-input-schema)
+             batch  (fn [id]
+                      (let [b (ds/->dataset {:id [id] :label [nil]})]
+                        (cond-> b (= location :batch) (vary-meta typed))))
+             source (stream/managed-view
+                     (fn []
+                       (swap! events conj :open)
+                       (with-meta (mapv batch [1 2 3])
+                                  (cond-> {:collet/close #(swap! events conj :close)}
+                                    (= location :reader) typed)))
+                     (cond-> {:rows-count 3} (= location :handle) typed))
+             result (partitioned source 2)]
+         (is (empty? @events))
+         (is (= 2 (:rows-count (meta result))))
+         (is (= (when (= location :handle) (:fields partition-input-schema)) (group-fields result)))
+         (stream/with-cursor [cur result]
+           (is (= (:fields partition-input-schema) (group-fields cur)))
+           (is (= :group (get-in (stream/schema cur) [:fields 0 :key])))
+           (is (= [[1 2] [3]]
+                  (mapv (fn [b]
+                          (is (= (:fields partition-input-schema) (group-fields b)))
+                          (group-ids b))
+                        cur))))
+         (is (= [:open :close] @events)))))))
+
+
+(deftest partition-uses-the-current-schema-on-each-replay
+  (let [columns (volatile! partition-input-schema)
+        source  (stream/view #(with-meta [(ds/->dataset {:id [1]})] {::schema/schema columns}) {})]
+    (stream/with-resources
+     (let [output (partitioned source 1)]
+       (doseq [kind [:int32 :int64]]
+         (vreset! columns (assoc-in partition-input-schema [:fields 0 :type] kind))
+         (is (= kind (:type (first (group-fields (first output)))))))))))
+
+
+(deftest partition-empty-readers-keep-their-types
+  (doseq [location [:reader :batch]]
+    (stream/with-resources
+     (let [source (stream/managed-view
+                   (fn []
+                     (if (= location :reader)
+                       (with-meta [] (stream/schema-meta {} partition-input-schema))
+                       [(vary-meta (ds/->dataset {:id [] :label []}) stream/schema-meta partition-input-schema)]))
+                   {:rows-count 0})
+           result (partitioned source 1)]
+       (is (zero? (or (:rows-count (meta result)) -1)))
+       (stream/with-cursor [cur result]
+         (is (= (:fields partition-input-schema) (group-fields cur)))
+         (is (nil? (seq cur))))))))
+
+
+(deftest partition-owns-its-cursor-and-borrows-its-source
+  (stream/with-resources
+   (let [events (atom [])
+         source (stream/managed-view
+                 (fn []
+                   (swap! events conj :open)
+                   (with-meta [(ds/->dataset {:id [1 2 3]})]
+                              {:collet/close #(swap! events conj :close)}))
+                 (stream/schema-meta {} partition-input-schema)
+                 #(swap! events conj :dispose))
+         result (partitioned source 1)]
+     (is (= [1] (reduce (fn [_ b] (reduced (group-ids b))) nil result)))
+     (is (= [:open :close] @events))
+     (is (thrown-with-msg? Exception #"stop" (reduce (fn [_ _] (throw (ex-info "stop" {}))) nil result)))
+     (is (= [:open :close :open :close] @events))
+     (is (= [1] (group-ids (first result))))
+     (stream/close! result)
+     (is (= [:open :close :open :close :open :close] @events))
+     (is (= 1 (count source)))
+     (stream/close! source)
+     (is (= :dispose (last @events))))))
+
+
+(deftest partition-replays-bounded-inference-without-reopening
+  (let [seen   (atom 0)
+        opens  (atom 0)
+        source (stream/view
+                (fn []
+                  (when (> (swap! opens inc) 1) (throw (ex-info "second open" {})))
+                  (iteration (fn [n] (when (< n 420) n))
+                             :initk 0
+                             :kf inc
+                             :vf (fn [n] (swap! seen inc) (ds/->dataset {:id [n]}))))
+                {})]
+    (stream/with-resources
+     (let [result (partitioned source 13)]
+       (is (zero? @opens))
+       (is (= (range 420)
+              (try
+                (stream/with-cursor [cur result]
+                  (is (= [:int64] (mapv :type (group-fields cur))))
+                  (is (<= 200 @seen 201))
+                  (into [] (mapcat group-ids) cur))
+                (catch clojure.lang.ExceptionInfo e (ex-message e)))))
+       (is (= [1 420] [@opens @seen]))))))
+
+
+(deftest partition-pulls-only-the-batches-needed-for-a-typed-group
+  (doseq [loc [:reader :batch]]
+    (stream/with-resources
+     (let [seen   (atom [])
+           source (stream/managed-view
+                   (fn []
+                     (let [batches (iteration (fn [n] (when (< n 5) n))
+                                              :initk 0
+                                              :kf inc
+                                              :vf (fn [n]
+                                                    (swap! seen conj n)
+                                                    (cond-> (ds/->dataset {:id [n]})
+                                                      (= loc :batch) (vary-meta stream/schema-meta partition-input-schema))))]
+                       (if (= loc :reader)
+                         (with-meta (reify
+                                     Iterable
+                                     (iterator [_] (clojure.lang.RT/iter batches)))
+                                    (stream/schema-meta {} partition-input-schema))
+                         batches)))
+                   {})
+           result (partitioned source 2)]
+       (stream/with-cursor [cur result]
+         (is (= (:fields partition-input-schema) (group-fields cur)))
+         (is (= (if (= loc :reader) [] [0]) @seen))
+         (is (= [0 1] (group-ids (.next ^java.util.Iterator cur))))
+         (is (= [0 1] @seen)))))))
+
+
+(deftest partition-replays-the-row-that-exceeded-the-sample-budget
+  (with-redefs [stream/byte-target 48]
+    (stream/with-resources
+     (let [input  (with-meta [(ds/->dataset {:id (range 7)})] {:ds-seq true})
+           result (partitioned input 3)]
+       (is (= [[0 1 2] [3 4 5] [6]] (mapv group-ids result)))))))
+
+
+(deftest partition-restores-physical-keys-once
+  (let [shape {:version 1 :fields [{:key :id :name "external" :type :int32}]}]
+    (doseq [loc [:reader :batch :logical]]
+      (stream/with-resources
+       (let [batch  (ds/->dataset {:external [7]})
+             source (stream/managed-view
+                     (fn []
+                       (case loc
+                         :logical (with-meta [(ds/->dataset {:id [42] :external [7]})] (stream/schema-meta {} shape))
+                         :reader (with-meta [batch] (stream/declared-meta shape))
+                         :batch [(vary-meta batch merge (stream/declared-meta shape))]))
+                     {})
+             result (partitioned source 1)]
+         (is (= [(if (= loc :logical) {:id 42 :external 7} {:id 7})]
+                (first (:group (first result))))))))))
+
+
+(deftest partition-resolves-mapped-fields-without-losing-null-columns
+  (let [calls (atom 0)
+        input (vary-meta (ds/->dataset {:id [1 2] :label [nil nil]}) stream/schema-meta partition-input-schema)]
+    (stream/with-resources
+     (let [mapped (sut/do-map-with [input] {:with (fn [{:keys [id]}] (swap! calls inc) {:total (* 3 id)})})
+           result (partitioned mapped 2)]
+       (is (zero? @calls))
+       (stream/with-cursor [cur result]
+         (is (= {:id :int32 :label :string :total :int64} (into {} (map (juxt :key :type)) (group-fields cur))))
+         (is (= [3 6] (mapv :total (first (:group (first (seq cur))))))))
+       (is (= 2 @calls))))))
+
+
+(deftest partition-preserves-mapped-fields-in-a-single-dataset
+  (let [input  (vary-meta (ds/->dataset {:id [1 2] :label [nil nil]}) stream/schema-meta partition-input-schema)
+        mapped (sut/do-map-with input {:with (fn [{:keys [id]}] {:total (* 3 id)})})
+        output (partitioned mapped 2)]
+    (is (ds/dataset? output))
+    (is (= {:id :int32 :label :string :total :int64} (into {} (map (juxt :key :type)) (group-fields output))))
+    (is (= [3 6] (mapv :total (first (:group output)))))))
+
+
+(deftest batch-mapper-keeps-logical-input-and-argument-order
+  (let [columns  {:version 1 :fields [{:key :item/id :name "item_id" :type :int64}]}
+        data     [(ds/->dataset {:item/id [1 2]})]
+        physical (with-meta [(ds/->dataset {:item_id [1 2]})] (stream/declared-meta columns))]
+    (doseq [source [data physical]
+            args   [nil [] [4 3]]]
+      (stream/with-resources
+       (let [mapper (fn
+                      ([row] {:total (:item/id row)})
+                      ([row a b] {:total (+ (* a (:item/id row)) b)}))
+             result (sut/do-map-with source {:with mapper :args args})]
+         (dotimes [_ 2]
+           (is (= (if (seq args) [7 11] [1 2]) (mapv :total (stream/rows result))))))))))
+
+
+(deftest lazy-slicer-views-borrow-their-input
+  (doseq [op [[:select {:columns [:id]}]
+              [:map {:with (fn [{:keys [id]}] {:value id})}]
+              [:filter {:by :id :predicate pos?}]
+              [:flatten {:by {:value [:items]}}]]]
+    (testing (name (first op))
+      (let [events (atom [])
+            batch  (ds/->dataset {:id [1] :items [[1 2]]})
+            source (stream/managed-view
+                    (fn []
+                      (swap! events conj :open)
+                      (with-meta [batch batch] {:collet/close #(swap! events conj :reader)}))
+                    {}
+                    #(swap! events conj :dispose))
+            child  (sut/prep-dataset {:sequence source :apply [op]})]
+        (try
+          (is (empty? @events))
+          (is (= :done (reduce (fn [_ _] (reduced :done)) nil child)))
+          (is (= [:open :reader] @events))
+          (is (thrown-with-msg? Exception #"stop" (reduce (fn [_ _] (throw (ex-info "stop" {}))) nil child)))
+          (is (= [:open :reader :open :reader] @events))
+          (stream/close! child)
+          (is (not-any? #{:dispose} @events))
+          (is (= 2 (try (count source) (catch Exception _ :closed))))
+          (finally (stream/close! child) (stream/close! source)))
+        (is (= [:open :reader :open :reader :open :reader :dispose] @events))))))
+
+
+(def ^:private eager-columns
+  {:version 1
+   :fields  [{:key :id :name "external" :type :int32}
+             {:key :label :name "label" :type :string}]})
+
+
+(defn- eager-input [location events batches]
+  (let [metadata (stream/declared-meta eager-columns)]
+    (stream/managed-view
+     (fn []
+       (swap! events conj :open)
+       (with-meta (if (= location :batch) (mapv #(vary-meta % merge metadata) batches) batches)
+                  (cond-> {:collet/close #(swap! events conj :close)}
+                    (= location :reader) (merge metadata))))
+     (if (= location :handle) metadata {})
+     #(swap! events conj :dispose))))
+
+
+(deftest eager-slicer-consumes-one-logical-traversal
+  (doseq [location         [:handle :reader :batch]
+          [operation args] [[:order {:by :id :comp compare}]
+                            [:group {:by :id :join-groups false}]
+                            [:group {:by :id :group-col :bucket}]
+                            [:fold {:by :id :columns {:n :row-count :label :first-value}}]]]
+    (testing (str location " " operation " " args)
+      (stream/with-resources
+       (let [events (atom [])
+             batch  #(ds/->dataset {:external % :label (repeat (count %) nil)})
+             source (eager-input location events [(batch []) (batch [2 1]) (batch [2])])
+             result (sut/prep-dataset {:sequence source :apply [[operation args]]})]
+         (is (= [:open :close] @events))
+         (if (false? (:join-groups args))
+           (do
+             (is (= [2 1] (keys result)))
+             (is (= [2 2] (vec (:id (get result 2)))))
+             (is (every? #(= eager-columns (stream/schema %)) (vals result))))
+           (do
+             (is (ds/dataset? result))
+             (is (not (stream/physical? result)))
+             (is (not (contains? result :external)))
+             (case operation
+               :order (do (is (= [1 2 2] (vec (:id result))))
+                          (is (= eager-columns (stream/schema result))))
+               :group (do (is (= [2 2 1] (vec (:id result)) (vec (:bucket result))))
+                          (is (= [:id :label :bucket] (mapv :key (:fields (stream/schema result))))))
+               :fold (do (is (= {1 1 2 2} (zipmap (:id result) (:n result))))
+                         (is (= :int32 (get-in (schema/index (stream/schema result)) [:id :type])))
+                         (is (= :string (get-in (schema/index (stream/schema result)) [:label :type])))))))
+         (is (= 3 (count source))))))))
+
+
+(deftest physical-fold-decodes-before-grouping-and-aggregation
+  (let [columns {:version 1
+                 :fields  [{:key :day :name "epoch" :type :local-date}
+                           {:key :paid :name "flag" :type :boolean}
+                           {:key :amount :name "amount" :type :int32}]}
+        batches (with-meta [(ds/->dataset {:epoch [1 1] :flag [0 1] :amount [2 3]})
+                            (ds/->dataset {:epoch [1] :flag [1] :amount [4]})]
+                           (stream/declared-meta columns))
+        result  (sut/prep-dataset {:sequence batches
+                                   :apply    [[:fold
+                                               {:by      :day
+                                                :columns {:flags  [:values :paid]
+                                                          :first  [:first-value :paid]
+                                                          :unique [:count-distinct :amount]
+                                                          :total  [:sum :amount]}}]]})
+        fields  (schema/index (schema/normalize (stream/schema result)))]
+    (is (= [{:day (LocalDate/ofEpochDay 1) :flags [false true true] :first false :unique 3 :total 9.0}]
+           (vec (ds/rows result))))
+    (is (= [:local-date :list :boolean :int64 :float64]
+           (mapv #(:type (fields %)) [:day :flags :first :unique :total])))
+    (is (= :boolean (get-in fields [:flags :element :type])))))
+
+
+(deftest eager-slicer-empty-reader-keeps-the-result-shape
+  (doseq [batches   [[] [(ds/->dataset [])]]
+          [op args] [[:order {:by :id :comp compare}]
+                     [:group {:by :id :join-groups false}]
+                     [:group {:by :id}]
+                     [:fold {:by :id :columns {:n :row-count}}]]]
+    (stream/with-resources
+     (let [events (atom [])
+           input  (stream/view #(do (swap! events conj :open)
+                                    (with-meta batches (stream/schema-meta {:collet/close (fn [] (swap! events conj :close))} eager-columns)))
+                               {})
+           result (sut/prep-dataset {:sequence input :apply [[op args]]})]
+       (is (= [:open :close] @events))
+       (if (false? (:join-groups args))
+         (is (and (instance? ham_fisted.LinkedHashMap result) (empty? result)))
+         (do (is (ds/dataset? result))
+             (is (zero? (ds/row-count result)))
+             (is (= (case op
+                      :order [:id :label]
+                      :group [:id :label :_group_by_key]
+                      :fold [:id :n])
+                    (vec (ds/column-names result))))
+             (is (= :int32 (get-in (schema/index (stream/schema result)) [:id :type])))))))))
+
+
+(deftest slicer-skips-columnless-empty-batches
+  (let [source (with-meta [(ds/->dataset []) (ds/->dataset {:id [2 1] :label [nil nil]})]
+                          (stream/schema-meta {} eager-columns))]
+    (stream/with-resources
+     (let [filtered (sut/do-filter source {:by :id :predicate odd?})]
+       (is (= [1] (mapv :id (stream/rows filtered))))
+       (is (= [:id :label] (ds/column-names (first filtered)))))
+     (is (= [1 2] (vec (:id (sut/do-order-by source {:by :id :comp compare})))))
+     (is (= #{1 2} (set (:id (sut/do-fold-by source {:by :id})))))
+     (is (= [2 1] (keys (sut/do-group-by source {:by :id :join-groups false})))))))
+
+
+(deftest eager-slicer-closes-the-current-reader-on-operation-failure
+  (doseq [op [[:group {:by :id}] [:order {:by :id :comp compare}] [:fold {:by :id}]]]
+    (stream/with-resources
+     (let [events  (atom [])
+           columns (assoc-in eager-columns [:fields 0 :type] :local-date)
+           source  (stream/managed-view
+                    (fn []
+                      (swap! events conj :open)
+                      (with-meta (vec (repeat 4 (ds/->dataset {:external ["invalid date"]})))
+                                 {:collet/close #(swap! events conj :close)}))
+                    (stream/declared-meta columns))]
+       (is (thrown? ClassCastException (sut/prep-dataset {:sequence source :apply [op]})))
+       (is (= [:open :close] @events) (name (first op)))
+       (is (= 4 (count source)))))))
+
+
+(deftest lazy-slicer-decodes-physical-rows-without-leaking-physical-columns
+  (doseq [location [:reader :batch]
+          op       [[:filter {:by :id :predicate odd?}] [:flatten {:by {:item [:items]}}]]]
+    (stream/with-resources
+     (let [columns (update eager-columns :fields conj {:key :items :name "values" :type :list :element {:type :string}})
+           m       (stream/declared-meta columns)
+           events  (atom [])
+           data    (ds/->dataset {:external [1 2] :label [nil nil] :values [["a" "b"] ["c"]]})
+           input   (stream/view (fn []
+                                  (swap! events conj :open)
+                                  (if (= location :batch)
+                                    [(vary-meta data merge m)]
+                                    (with-meta [data] m)))
+                                {:rows-count 2})
+           child   (sut/prep-dataset {:sequence input :apply [op]})]
+       (is (empty? @events))
+       (is (nil? (:rows-count (meta child))))
+       (let [[batch] (vec child)]
+         (is (= [:open] @events))
+         (is (not (stream/physical? batch)))
+         (is (not (contains? batch :external)))
+         (is (not (contains? batch :values)))
+         (if (= :filter (first op))
+           (do (is (= [1] (vec (:id batch))))
+               (is (= columns (stream/schema batch))))
+           (do (is (= ["a" "b" "c"] (vec (:item batch))))
+               (is (= [1 1 2] (vec (:id batch))))
+               (is (nil? (stream/schema batch))))))))))
+
+
+(deftest slicer-never-decodes-logical-cells-again
+  (let [input (with-meta [(ds/->dataset {:id [2 1] :label [nil nil]})]
+                         (stream/schema-meta {:ds-seq true} eager-columns))]
+    (stream/with-resources
+     (with-redefs [collet.arrow/row-decoder   (fn [_] (throw (ex-info "already logical" {})))
+                   collet.arrow/batch-decoder (fn [_] (throw (ex-info "already logical" {})))]
+       (doseq [op [[:order {:by :id :comp compare}]
+                   [:group {:by :id :join-groups false}]
+                   [:fold {:by :id}]
+                   [:filter {:by :id :predicate odd?}]]]
+         (let [result (sut/prep-dataset {:sequence input :apply [op]})]
+           (is (seq result))))))))
+
+
+(deftest row-positions-ignore-batch-boundaries
+  (let [ids      [1 2 3 4 5 6]
+        layouts  [[6] [3 2 1] [1 1 1 1 1 1] [0 4 0 2]]
+        split    (fn [sizes]
+                   (first (reduce (fn [[out ids] n] [(conj out (ds/->dataset {:id (vec (take n ids))})) (drop n ids)])
+                                  [[] ids]
+                                  sizes)))
+        read-ids (fn [result]
+                   (vec (mapcat :id (if (ds/dataset? result) [result] result))))]
+    (doseq [args   [{:rows [0]} {:rows [2]} {:rows [1 3 5]} {:rows [4 0 4]} {:rows []} {:rows [5 3 1] :drop-rows [0]}
+                    {:drop-rows [0]} {:drop-rows [5 1 1]} {:drop-rows [9]} {:rows [0 2 4] :drop-rows [1]}]
+            layout layouts]
+      (testing [args layout]
+        (let [events   (atom [])
+              result   (sut/do-select (stream/view (tf/tracked-reader events (split layout)) {}) args)
+              expected (read-ids (sut/do-select (ds/->dataset {:id ids}) args))]
+          (is (= expected (read-ids result)))
+          (is (= expected (read-ids result)) "each traversal counts from the start")
+          (is (= (count (filter #{:open} @events)) (count (filter #{:close} @events)))))))
+    (doseq [layout layouts
+            args   [{:rows [2 6]} {:rows [6 2]} {:rows [-1]} {:drop-rows [-1]}]]
+      (testing [args layout]
+        (is (thrown-with-msg? Exception
+                              #"out of range|negative"
+                              (read-ids (sut/do-select (stream/view #(split layout) {}) args))))))))

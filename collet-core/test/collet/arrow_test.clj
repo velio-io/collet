@@ -3,6 +3,8 @@
    [clojure.java.io :as io]
    [clojure.test :refer :all]
    [collet.arrow :as sut]
+   [collet.schema :as schema]
+   [collet.stream :as stream]
    [collet.test-fixtures :as tf]
    [tech.v3.dataset :as ds])
   (:import
@@ -15,7 +17,7 @@
    [org.apache.arrow.vector.types TimeUnit]
    [org.apache.arrow.vector VectorSchemaRoot]
    [org.apache.arrow.memory RootAllocator]
-   [org.apache.arrow.vector.complex ListVector]))
+   [org.apache.arrow.vector.ipc ArrowReader]))
 
 
 (use-fixtures :once (tf/instrument! 'collet.arrow))
@@ -24,15 +26,71 @@
 (declare with-arrow-file)
 
 
-(deftest test-ds->columns
-  (let [dataset (ds/->dataset [{:name "Alice" :age 30 :scores [95 85 75] :dob (LocalDateTime/of 2000 1 1 12 34 56)}
-                               {:name "Bob" :age 25 :scores [88 78 68] :dob (LocalDateTime/of 2001 2 2 12 34 56)}])
-        columns (sut/ds->columns dataset)]
-    (is (= (count columns) 4))
-    (is (= (first columns) [:name "name" :string]))
-    (is (= (second columns) [:age "age" :int64]))
-    (is (= (nth columns 2) [:scores "scores" [:list :int64]]))
-    (is (= (nth columns 3) [:dob "dob" :local-date-time]))))
+(deftest failed-ipc-setup-releases-only-the-owned-file
+  (let [file     (File/createTempFile "collet-bad-ipc" ".arrow")
+        columns  {:version 1 :fields [{:key :id :type :int64}]}
+        releases (atom 0)]
+    (try
+      (is (thrown? Exception (sut/read-dataset file columns)))
+      (is (.exists file))
+      (is (thrown? Exception
+                   (sut/read-dataset file
+                                     columns
+                                     #(do (swap! releases inc) (stream/delete-file! file)))))
+      (is (= 1 @releases))
+      (is (not (.exists file)))
+      (finally (.delete file)))))
+
+
+(deftest returned-dataset-stream-owns-its-reader-lifetime
+  (with-open [allocator (RootAllocator.)
+              reader    (proxy [ArrowReader] [allocator]
+                          (readSchema [] (Schema. []))
+                          (loadNextBatch [] false)
+                          (bytesRead [] 0)
+                          (closeReadSource [] nil))]
+    (let [closed (atom 0)
+          stream (sut/reader->dataset-seq reader {:version 1 :fields []} #(swap! closed inc))]
+      (is (:ds-seq (meta stream)))
+      (is (empty? stream))
+      ((:collet/close (meta stream)))
+      (is (= 1 @closed)))))
+
+
+(deftest failed-arrow-read-keeps-the-decoding-error
+  (let [primary (ex-info "read" {})
+        cleanup (ex-info "close" {})]
+    (with-open [allocator (RootAllocator.)
+                reader    (proxy [ArrowReader] [allocator]
+                            (readSchema [] (Schema. []))
+                            (loadNextBatch [] (throw primary))
+                            (bytesRead [] 0)
+                            (closeReadSource [] nil))]
+      (is (identical? primary
+                      (try (first (sut/reader->dataset-seq reader {:version 1 :fields []} #(throw cleanup)))
+                           (catch Throwable t t))))
+      (is (= [cleanup] (vec (.getSuppressed ^Throwable primary)))))))
+
+
+(deftest surviving-tail-keeps-reader-open
+  (with-arrow-file
+   (fn [file]
+     (let [schema (sut/infer-schema! [{:v "first"}])]
+       (with-open [out (sut/make-writer file schema)]
+         (doseq [v ["first" "second"]] (sut/write out [{:v v}])))
+       (let [tail (rest (sut/read-arrow-record-batches file schema))]
+         (dotimes [_ 4]
+           (System/gc)
+           (Thread/sleep 50))
+         (is (= [[{:v "second"}]] (vec tail))))))))
+
+
+(deftest infer-dataset-schema
+  (let [dataset (ds/->dataset [{:name "Alice" :age 30 :scores [95 85 75] :dob (LocalDateTime/of 2000 1 1 12 34 56)}])
+        fields  (:fields (sut/infer-schema! dataset))]
+    (is (= [:name :age :scores :dob] (mapv :key fields)))
+    (is (= [:string :int64 :list :local-date-time] (mapv :type fields)))
+    (is (= :int64 (get-in fields [2 :element :type])))))
 
 
 (deftest test-get-columns
@@ -51,21 +109,21 @@
 
 
 (deftest test-create-field
-  (let [field (sut/create-field "age" :int32)]
+  (let [field (sut/descriptor->field {:name "age" :type :int32})]
     (is (= (.getName field) "age"))
     (is (= (.getType (.getFieldType field)) (ArrowType$Int. 32 true)))))
 
 
 (deftest test-create-zoned-field
-  (let [field (sut/create-zoned-field "timestamp" :instant "UTC")]
+  (let [field (sut/descriptor->field {:name "timestamp" :type :instant :timezone "UTC"})]
     (is (= (.getName field) "timestamp"))
     (is (= (.getType (.getFieldType field)) (ArrowType$Timestamp. TimeUnit/MICROSECOND "UTC")))))
 
 
 (deftest test-create-schema
-  (let [columns [[:name "name" :string]
-                 [:age "age" :int32]
-                 [:scores "scores" [:list :int32]]]
+  (let [columns {:fields [{:key :name :name "name" :type :string}
+                          {:key :age :name "age" :type :int32}
+                          {:key :scores :name "scores" :type :list :element {:type :int32}}]}
         schema  (sut/create-schema columns)]
     (is (instance? Schema schema))
     (is (= (count (.getFields schema)) 3))))
@@ -96,49 +154,17 @@
     (is (= (sut/instant->nanos instant) 123456000000))))
 
 
-(deftest test-write-list-item
-  (let [allocator (RootAllocator.)
-        vector    (ListVector/empty "list" allocator)
-        writer    (.getWriter vector)]
-    (.setPosition writer 0)
-    (.startList writer)
-    (sut/write-list-item writer :int32 42)
-    (.setValueCount writer 1)
-    (.endList writer)
-    (.setValueCount vector 1)
-
-    (is (= (.getObject vector 0) [42]))))
-
-
-(deftest test-set-column-vector
-  (let [allocator   (RootAllocator.)
-        schema      (sut/create-schema [[:name "name" :string]
-                                        [:age "age" :int32]])
-        schema-root (VectorSchemaRoot/create schema allocator)
-        batch       [{:name "Alice" :age 30}
-                     {:name "Bob" :age 25}]]
-    (sut/set-column-vector {:schema-root schema-root
-                            :column-name "name"
-                            :column-type :string
-                            :column      (map :name batch)
-                            :batch-size  (count batch)})
-    (sut/set-column-vector {:schema-root schema-root
-                            :column-name "age"
-                            :column-type :int32
-                            :column      (map :age batch)
-                            :batch-size  (count batch)})
-    (.setRowCount schema-root (count batch))
-
-    (is (= (str (.getObject (.getVector schema-root "name") 0)) "Alice"))
-    (is (= (str (.getObject (.getVector schema-root "name") 1)) "Bob"))
-    (is (= (.getObject (.getVector schema-root "age") 0) 30))
-    (is (= (.getObject (.getVector schema-root "age") 1) 25))))
+(deftest list-vector-write
+  (let [columns {:fields [{:key :items :name "items" :type :list :element {:type :int32}}]}]
+    (with-open [allocator (RootAllocator.)
+                root      (VectorSchemaRoot/create (sut/create-schema columns) allocator)]
+      (sut/set-vectors-data root columns [{:items [42]}])
+      (is (= [42] (.getObject (.getVector root "items") 0))))))
 
 
 (deftest test-set-vectors-data
   (let [allocator   (RootAllocator.)
-        columns     [[:name "name" :string]
-                     [:age "age" :int32]]
+        columns     {:version 1 :fields [{:key :name :name "name" :type :string} {:key :age :name "age" :type :int32}]}
         schema      (sut/create-schema columns)
         schema-root (VectorSchemaRoot/create schema allocator)
         batch       [{:name "Alice" :age 30}
@@ -289,7 +315,7 @@
 
 
 (def nested-schema
-  (sut/normalize-schema
+  (schema/normalize
    {:version 1
     :fields  [{:key :id :name "id" :type :int64}
               {:key    :address
@@ -382,30 +408,27 @@
                                       :nullable? true
                                       :fields    [{:key :score :name "score" :type :int32 :nullable? true}]}}}]]
     (testing description
-      (is (= expected (sut/normalize-descriptor input)))))
+      (is (= expected (schema/normalize-descriptor input)))))
   (doseq [{:keys [description input expected]}
           [{:description "canonical schema"
             :input       {:fields [{:key :id :name "id" :type :string}]}
             :expected    {:version 1
                           :fields  [{:key :id :name "id" :type :string :nullable? true}]}}
-           {:description "legacy column triplet"
-            :input       [[:id "id" :string]]
-            :expected    {:version 1
-                          :fields  [{:key :id :name "id" :type :string :nullable? true}]}}]]
+          ]]
     (testing description
-      (is (= expected (sut/normalize-schema input))))))
+      (is (= expected (schema/normalize input))))))
 
 
 (deftest malli-normalization-test
   (let [descriptor
-        (sut/normalize-descriptor
+        (schema/normalize-descriptor
          {:type       :instant
           :nullable?  nil
           :timezone   false
           :custom-tag {:keep true}})
-        map-descriptor (sut/normalize-descriptor {:type :map})
+        map-descriptor (schema/normalize-descriptor {:type :map})
         schema
-        (sut/normalize-schema
+        (schema/normalize
          {:version nil
           :ignored :drop
           :fields  [{:key       :events
@@ -456,107 +479,101 @@
                      :type      :list
                      :nullable? true
                      :element   {:type :int32 :nullable? true}}]}
-         (sut/normalize-schema
-          [[:created-at "created_at" [:zoned :instant]]
-           [:scores "scores" [:list :int32]]]))))
+         (schema/normalize
+          {:fields [{:key :created-at :name "created_at" :type :instant}
+                    {:key :scores :name "scores" :type :list :element {:type :int32}}]}))))
 
 
 (deftest malli-schema-validation-errors-test
   (doseq [{:keys [reason message normalize]}
           [{:reason    :invalid-descriptor
             :message   "Arrow descriptor must be a keyword or map."
-            :normalize #(sut/normalize-descriptor [])}
+            :normalize #(schema/normalize-descriptor [])}
            {:reason    :unsupported-type
             :message   "Unsupported Arrow type :wat."
-            :normalize #(sut/normalize-descriptor {:type :wat})}
+            :normalize #(schema/normalize-descriptor {:type :wat})}
            {:reason    :invalid-struct
             :message   "Arrow Struct requires an ordered :fields vector."
-            :normalize #(sut/normalize-descriptor {:type :struct})}
+            :normalize #(schema/normalize-descriptor {:type :struct})}
            {:reason    :invalid-map-key
             :message   "Arrow Map keys must be non-null UTF-8 strings."
-            :normalize #(sut/normalize-descriptor
+            :normalize #(schema/normalize-descriptor
                          {:type :map :key-type {:type :string}})}
            {:reason    :invalid-map-value
             :message   "Arrow Map values must be nullable UTF-8 strings."
-            :normalize #(sut/normalize-descriptor
+            :normalize #(schema/normalize-descriptor
                          {:type :map :value-type {:type :string :nullable? false}})}
            {:reason    :missing-list-element
             :message   "Arrow List requires :element."
-            :normalize #(sut/normalize-descriptor {:type :list})}
+            :normalize #(schema/normalize-descriptor {:type :list})}
            {:reason    :invalid-fixed-size
             :message   "Arrow fixed-size list requires a positive :size."
-            :normalize #(sut/normalize-descriptor
+            :normalize #(schema/normalize-descriptor
                          {:type :fixed-size-list :size 0 :element :float32})}
            {:reason    :invalid-fixed-size
             :message   "Arrow fixed-size list :size must not exceed 2147483647."
-            :normalize #(sut/normalize-descriptor
+            :normalize #(schema/normalize-descriptor
                          {:type    :fixed-size-list
                           :size    2147483648
                           :element :float32})}
            {:reason    :invalid-fixed-size-element
             :message   "Arrow fixed-size lists currently require Float32 elements."
-            :normalize #(sut/normalize-descriptor
+            :normalize #(schema/normalize-descriptor
                          {:type :fixed-size-list :size 1 :element :int32})}
            {:reason    :invalid-timezone
             :message   "Arrow timezone must be a string."
-            :normalize #(sut/normalize-descriptor
+            :normalize #(schema/normalize-descriptor
                          {:type :instant :timezone 42})}
            {:reason    :invalid-decimal-width
             :message   "Arrow decimal :bit-width must be 128 or 256."
-            :normalize #(sut/normalize-descriptor
+            :normalize #(schema/normalize-descriptor
                          {:type :decimal :bit-width 1 :precision 1 :scale 0})}
            {:reason    :invalid-decimal-precision
             :message   "Arrow decimal precision must be between 1 and 38."
-            :normalize #(sut/normalize-descriptor
+            :normalize #(schema/normalize-descriptor
                          {:type :decimal :bit-width 128 :precision 39 :scale 0})}
            {:reason    :invalid-decimal-scale
             :message   "Arrow decimal scale must be between zero and its precision."
-            :normalize #(sut/normalize-descriptor
+            :normalize #(schema/normalize-descriptor
                          {:type :decimal :bit-width 128 :precision 1 :scale 2})}
            {:reason    :invalid-decimal-logical-type
             :message   "Arrow decimal logical type must be :big-integer when present."
-            :normalize #(sut/normalize-descriptor
+            :normalize #(schema/normalize-descriptor
                          {:type :decimal :bit-width 128 :precision 1 :scale 0 :logical-type :wat})}
            {:reason    :invalid-big-integer-scale
             :message   "Logical BigInteger decimals require scale zero."
-            :normalize #(sut/normalize-descriptor
+            :normalize #(schema/normalize-descriptor
                          {:type :decimal :bit-width 128 :precision 1 :scale 1 :logical-type :big-integer})}
            {:reason    :invalid-field-key
             :message   "Arrow field :key must be a keyword or string."
-            :normalize #(sut/normalize-field {:type :string :name "field"})}
+            :normalize #(schema/normalize-field {:type :string :name "field"})}
            {:reason    :invalid-field-name
             :message   "Arrow field :name must be a string."
-            :normalize #(sut/normalize-field {:type :string :key :field})}
+            :normalize #(schema/normalize-field {:type :string :key :field})}
            {:reason    :invalid-schema
-            :message   "Arrow schema must be a map or legacy column vector."
-            :normalize #(sut/normalize-schema nil)}
+            :message   "Arrow schema must be a map."
+            :normalize #(schema/normalize nil)}
            {:reason    :unsupported-schema-version
             :message   "Unsupported Arrow schema version 2."
-            :normalize #(sut/normalize-schema {:version 2 :fields []})}
+            :normalize #(schema/normalize {:version 2 :fields []})}
            {:reason    :invalid-fields
             :message   "Arrow schema requires an ordered :fields vector."
-            :normalize #(sut/normalize-schema {:version 1})}
-           {:reason    :invalid-legacy-column
-            :message   "Legacy Arrow columns must be [key physical-name type] triplets."
-            :normalize #(sut/normalize-schema [[:id "id"]])}
-           {:reason    :invalid-legacy-column
-            :message   "Arrow columns must use a known legacy type or descriptor map."
-            :normalize #(sut/normalize-schema [[:id "id" 42]])}
+            :normalize #(schema/normalize {:version 1})}
            {:reason    :duplicate-field-name
             :message   "Arrow field names must be unique."
-            :normalize #(sut/normalize-schema
+            :normalize #(schema/normalize
                          {:version 1
                           :fields  [{:key :first :name "name" :type :string}
                                     {:key :second :name "name" :type :string}]})}
            {:reason    :duplicate-field-key
             :message   "Arrow field keys must be unique."
-            :normalize #(sut/normalize-schema
+            :normalize #(schema/normalize
                          {:version 1
                           :fields  [{:key :name :name "first" :type :string}
                                     {:key :name :name "second" :type :string}]})}
            {:reason    :duplicate-field-key
             :message   "Arrow field keys must be unique."
-            :normalize #(sut/normalize-schema
+            :normalize #(schema/normalize
                          {:version 1
                           :fields  [{:key    :profile
                                      :name   "profile"
@@ -572,7 +589,7 @@
         (is (= reason (:reason data)))
         (is (not-any? #(contains? data %) [:value :schema :errors :row :batch])))))
   (let [error (normalization-error
-               #(sut/normalize-descriptor
+               #(schema/normalize-descriptor
                  {:type         :decimal
                   :bit-width    1
                   :precision    0
@@ -581,12 +598,12 @@
     (is (= :invalid-decimal-width (:reason (ex-data error)))))
   (doseq [{:keys [description normalize reason message]}
           [{:description "schema version precedes an invalid field"
-            :normalize   #(sut/normalize-schema
+            :normalize   #(schema/normalize
                            {:version 2 :fields [{:type :string}]})
             :reason      :unsupported-schema-version
             :message     "Unsupported Arrow schema version 2."}
-           {:description "an earlier legacy field precedes a later malformed triplet"
-            :normalize   #(sut/normalize-schema [[:id "id" :wat] [:broken]])
+           {:description "the first invalid field takes precedence"
+            :normalize   #(schema/normalize {:fields [{:key :id :name "id" :type :wat} {:type :int64}]})
             :reason      :unsupported-type
             :message     "Unsupported Arrow type :wat."}]]
     (testing description
@@ -653,13 +670,13 @@
              rows     (mapv #(sut/prep-record % nested-schema)
                             (mapcat ds/rows datasets))]
          (is (= [2 1] (mapv ds/row-count datasets)))
-         (is (= nested-schema (:arrow-columns (meta datasets))))
+         (is (= nested-schema (stream/schema datasets)))
          (is (= expected rows)))))))
 
 
 (deftest nested-uuid-roundtrip-test
   (let [id     (random-uuid)
-        schema (sut/normalize-schema
+        schema (schema/normalize
                 {:version 1
                  :fields  [{:key    :profile
                             :name   "profile"
@@ -682,7 +699,7 @@
 
 
 (deftest missing-dataset-field-validation-test
-  (let [schema (sut/normalize-schema
+  (let [schema (schema/normalize
                 {:version 1
                  :fields  [{:key       :logical-id
                             :name      "physical_id"
@@ -701,7 +718,7 @@
         fixed-length (write-error nested-schema [{:embedding [1.0 2.0]}])
         duplicate-child
         (try
-          (sut/normalize-schema
+          (schema/normalize
            {:version 1
             :fields  [{:key    :profile
                        :name   "profile"
@@ -711,7 +728,7 @@
           (catch ExceptionInfo error
             error))
         nested-score (write-error
-                      (sut/normalize-schema
+                      (schema/normalize
                        {:version 1
                         :fields  [{:key     :events
                                    :name    "events"
@@ -736,7 +753,7 @@
   (let [max-128 (BigDecimal. (apply str (repeat 38 "9")))
         max-256 (BigDecimal. (apply str (repeat 76 "9")))
         max-big (BigInteger. (apply str (repeat 76 "9")))
-        schema  (sut/normalize-schema
+        schema  (schema/normalize
                  {:version 1
                   :fields  [{:key       :d128
                              :name      "d128"
@@ -769,7 +786,7 @@
                   (sut/prep-record schema))))))
     (let [rounding (write-error nested-schema [{:amount (BigDecimal. "1.234")}])
           overflow (write-error
-                    (sut/normalize-schema
+                    (schema/normalize
                      {:version 1
                       :fields  [{:key :value :name "value" :type :int8}]})
                     [{:value 128}])]
@@ -778,7 +795,7 @@
     (is (= :invalid-decimal-precision
            (:reason (ex-data
                      (try
-                       (sut/normalize-schema
+                       (schema/normalize
                         {:version 1
                          :fields  [{:key       :bad
                                     :name      "bad"
@@ -790,7 +807,7 @@
                          error))))))))
 
 
-(deftest inference-and-legacy-date-test
+(deftest inference-rejects-unsupported-dates
   (is (= :collet.error/arrow-schema-required
          (:collet.error/type
           (ex-data
@@ -807,7 +824,7 @@
              (catch ExceptionInfo error
                error))))))
   (let [error (write-error
-               (sut/normalize-schema
+               (schema/normalize
                 {:version 1
                  :fields  [{:key :created-at :name "created_at" :type :instant}]})
                [{:created-at (Date.)}])]
@@ -817,3 +834,160 @@
              :fields
              first
              :type))))
+
+
+(deftest sparse-and-dataset-rows-have-one-key-space
+  (let [columns {:version 1 :fields [{:key :b :name "a" :type :int64} {:key :a :name "b" :type :int64}]}]
+    (doseq [[input expected] [[[{:a 7}] [nil 7]]
+                              [(ds/->dataset {:a [7] :b [9]}) [9 7]]
+                              [(with-meta (ds/->dataset {:a [7] :b [9]}) (stream/declared-meta columns)) [7 9]]]]
+      (with-open [allocator (RootAllocator.)
+                  root      (VectorSchemaRoot/create (sut/create-schema columns) allocator)]
+        (sut/set-vectors-data root columns input)
+        (is (= expected
+               [(.getObject (.getVector root "a") 0)
+                (.getObject (.getVector root "b") 0)]))))))
+
+
+(deftest nested-aliases-use-only-the-current-key-space
+  (doseq [[a b] [[:a :b] ["a" "b"]]]
+    (let [columns (schema/normalize
+                   {:version 1
+                    :fields  [{:key    :s
+                               :name   "s"
+                               :type   :struct
+                               :fields [{:key b :name "a" :type :int64}
+                                        {:key a :name "b" :type :int64}]}]})
+          rows    [{:s {b 1}} {:s {a 4}} {:s {a 3 b 2}} {:s {a nil b 5}}]]
+      (with-arrow-file
+       (fn [file]
+         (with-open [writer (sut/make-writer file columns)]
+           (sut/write writer rows))
+         (stream/with-resources
+          (is (= [{b 1 a nil} {a 4 b nil} {a 3 b 2} {a nil b 5}]
+                 (mapv :s (stream/rows (sut/read-dataset file columns))))))))
+      (let [required (assoc-in columns [:fields 0 :fields 1 :nullable?] false)]
+        (is (= [0 :s a] (:path (ex-data (write-error required [{:s {b 1}}])))))))))
+
+
+(deftest single-use-list-sampling-stops-at-the-inference-limit
+  (let [seen (atom 0)
+        xs   (eduction (map (fn [x] (swap! seen inc) x)) (range 4096))
+        {:keys [columns batches]} (sut/infer-batches {:batches [[{:values xs}]]})]
+    (is (= :int64 (get-in columns [:fields 0 :element :type])))
+    (is (= 200 @seen))
+    (is (= (range 4096) (vec (:values (ffirst batches)))))
+    (is (= 4096 @seen))))
+
+
+(deftest deferred-lists-have-bounded-samples
+  (doseq [kind   [:lazy :managed :eduction]
+          budget [1024 stream/byte-target]]
+    (stream/with-resources
+     (let [reads (atom 0)
+           item  (fn [n] (swap! reads inc) (str n (.repeat "x" 256)))
+           xs    (case kind
+                   :lazy (map item (range 1024))
+                   :managed (stream/managed-seq #(map item (range 1024)) {} nil)
+                   :eduction (eduction (map item) (range 1024)))
+           batch (ds/->dataset {:tags [xs]})
+           {:keys [columns batches]} (with-redefs [stream/byte-target budget]
+                                       (sut/infer-batches {:batches [batch]}))]
+       (is (= :string (get-in columns [:fields 0 :element :type])))
+       ;; A chunked lazy source may have produced the rest of its current chunk.
+       (is (<= 1 @reads (if (= budget 1024) 32 224)) [kind budget])
+       (is (= 1024 (count (vec (:tags (first (stream/rows batches)))))))
+       (is (= 1024 @reads)))))
+  (let [xs (map #(if (< % 500) % (throw (ex-info "Read past the sample" {}))) (range 8192))]
+    (is (= :int64 (get-in (sut/infer-schema! (ds/->dataset {:tags [xs]})) [:fields 0 :element :type])))))
+
+
+(deftest sampling-reuses-unchanged-record-vectors
+  (let [rows              (mapv #(hash-map :id %) (range 4096))
+        {:keys [batches]} (sut/infer-batches {:batches [rows]})
+        reused?           (identical? rows (first batches))]
+    (is reused?)))
+
+
+(deftest sampling-resumes-the-original-batch-iterator
+  (let [rows              (mapv #(hash-map :id %) (range 205))
+        it                (.iterator ^Iterable rows)
+        opens             (atom 0)
+        batch             (eduction (map identity)
+                                    (reify
+                                     Iterable
+                                     (iterator [_] (swap! opens inc) it)))
+        {:keys [batches]} (sut/infer-batches {:batches [[] batch []]})]
+    (is (= rows (vec (apply concat batches))))
+    (is (= 1 @opens))))
+
+
+(deftest physical-nested-names-accept-both-spellings
+  (let [profile  {:type   :struct
+                  :fields [{:key :app/id :name "external" :type :int64}
+                           {:key :active? :name "active" :type :boolean}]}
+        columns  (schema/normalize
+                  {:version 1
+                   :fields  [(assoc profile
+                               :key :profile
+                               :name "profile")
+                             {:key :history :name "history" :type :list :element profile}
+                             {:key :attrs :name "attrs" :type :map}]})
+        decode   (sut/row-decoder columns)
+        batch    (sut/batch-decoder columns)
+        logical  {:app/id 42 :active? false}
+        expected {:profile logical :history [nil logical] :attrs {"x" "v" "y" nil}}]
+    (doseq [k [keyword identity]]
+      (let [physical {(k "external") 42 (k "active") false}
+            row      {:profile physical
+                      :history [nil physical]
+                      :attrs   [{(k "key") "x" (k "value") "v"} {(k "key") "y" (k "value") nil}]}]
+        (is (= expected (decode row)))
+        (is (= expected (first (ds/rows (batch (ds/->dataset [row]))))))))
+    (is (= expected (decode expected)))))
+
+
+(deftest nested-physical-aliases-read-the-original-field
+  (let [columns (schema/normalize
+                 {:version 1
+                  :fields  [{:key    :s
+                             :name   "s"
+                             :type   :struct
+                             :fields [{:key :b :name "a" :type :int64}
+                                      {:key :a :name "b" :type :int64}]}]})
+        decode  (sut/row-decoder columns)]
+    (doseq [s [{:a 1} {"a" 1}]]
+      (is (= {:s {:b 1 :a nil}} (decode {:s s}))))))
+
+
+(deftest int64-preserves-fixed-and-arbitrary-precision-integers
+  (let [columns {:version 1 :fields [{:key :id :name "id" :type :int64}]}
+        values  [Long/MIN_VALUE (byte -1) (short 0) (int 1) Long/MAX_VALUE 42N (biginteger -9)]]
+    (with-open [allocator (RootAllocator.)
+                root      (VectorSchemaRoot/create (sut/create-schema columns) allocator)]
+      (sut/set-vectors-data root columns (mapv #(hash-map :id %) values))
+      (is (= values (mapv #(.getObject (.getVector root "id") %) (range (count values)))))
+      (doseq [v [0.5 1M 1/2 "2" false]]
+        (is (= :expected-integer
+               (try (sut/set-vectors-data root columns [{:id v}])
+                    :written
+                    (catch ExceptionInfo e (:reason (ex-data e))))))))))
+
+
+(deftest integer-bounds-are-exact-for-each-width
+  (doseq [bits    [8 16 32 64]
+          signed? [true false]]
+    (let [t       (keyword (str (if signed? "int" "uint") bits))
+          top     (.shiftLeft BigInteger/ONE (if signed? (dec bits) bits))
+          minimum (if signed? (.negate top) BigInteger/ZERO)
+          maximum (.subtract top BigInteger/ONE)
+          columns {:version 1 :fields [{:key :id :name "id" :type t}]}]
+      (with-open [allocator (RootAllocator.)
+                  root      (VectorSchemaRoot/create (sut/create-schema columns) allocator)]
+        (sut/set-vectors-data root columns [{:id minimum} {:id maximum}])
+        (is (= 2 (.getValueCount (.getVector root "id"))))
+        (doseq [v [(dec minimum) (inc maximum)]]
+          (is (= :integer-overflow
+                 (try (sut/set-vectors-data root columns [{:id v}])
+                      :written
+                      (catch ExceptionInfo e (:reason (ex-data e)))))))))))

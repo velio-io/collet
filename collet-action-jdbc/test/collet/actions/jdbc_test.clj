@@ -1,21 +1,295 @@
 (ns collet.actions.jdbc-test
   (:require
+   [charred.api :as charred]
    [clj-test-containers.core :as tc]
+   [clojure.java.io :as io]
    [clojure.test :refer :all]
    [collet.actions.jdbc :as sut]
+   [collet.arrow :as arrow]
    [collet.core :as collet]
    [collet.deps :as collet.deps]
+   [collet.stream :as stream]
    [collet.test-containers :as containers]
    [collet.test-fixtures :as tf]
    [collet.utils :as utils]
+   [honey.sql :as sql]
    [next.jdbc :as jdbc]
    [tech.v3.dataset :as ds])
   (:import
    [clojure.lang LazySeq]
+   [java.io Closeable File]
+   [java.sql Connection Types]
    [java.time LocalDate LocalDateTime LocalTime Duration]))
 
 
 (use-fixtures :once (tf/instrument! 'collet.actions.jdbc))
+
+
+(deftest expand-datasets-keeps-the-classifying-traversal
+  (doseq [items [[{:id 2} {:id 1}]
+                 [(ds/->dataset []) (ds/->dataset {:id [2 1]})]
+                 []]]
+    (let [opens    (atom 0)
+          expanded (sut/expand-datasets {:nested {:values (tf/counted-input opens items)}})]
+      (is (= (if (seq items) [{:id 2} {:id 1}] []) (vec (seq (get-in expanded [:nested :values])))))
+      (is (= 1 @opens))))
+  (let [events (atom [])
+        input  (stream/view (tf/tracked-reader events [(ds/->dataset {:id [2 1]})]) {})
+        values (:values (sut/expand-datasets {:values input}))]
+    (is (empty? @events))
+    (is (= [{:id 2} {:id 1}] (vec values) (vec values)))
+    (is (= [:open :read :close] @events))))
+
+
+(deftest jdbc-execution-scopes-readers-to-formatting
+  (doseq [fail? [false true]]
+    (let [events  (atom [])
+          batches (mapv #(ds/->dataset {:id [%]}) (range 6))
+          source  (stream/managed-view (tf/tracked-reader events batches) {} #(swap! events conj :dispose))
+          db      (java.sql.DriverManager/getConnection "jdbc:duckdb:")
+          execute #(sut/execute-statement {:connection "jdbc:duckdb:"
+                                           :statement  {:insert-into :demo :columns [:id] :values source}})]
+      (try
+        (stream/with-resources
+         (with-redefs [sut/prep-connection (constantly db)
+                       jdbc/execute!       (fn [_ sql _] (swap! events conj :execute) sql)]
+           (if fail?
+             (with-redefs [sql/format (fn [statement _]
+                                        (throw (ex-info "Format failed" {:row (first (:values statement))})))]
+               (is (thrown-with-msg? Exception #"Format failed" (execute))))
+             (is (= ["INSERT INTO demo (id) VALUES (?), (?), (?), (?), (?), (?)" 0 1 2 3 4 5]
+                    (execute))))
+           (is (= (if fail?
+                    [:open :read :close]
+                    [:open :read :read :read :read :read :read :close :execute])
+                  @events))
+           (is (.isClosed db))
+           (is (= 6 (count source)))))
+        (finally (.close db) (stream/close! source))))))
+
+
+(defn- query-rows [rows options]
+  ;; Substitute only the driver boundary. Keep conversion, collection and
+  ;; file I/O in the action, with a connection that reports every close.
+  (let [closes (atom 0)
+        conn   (reify
+                Connection
+                (close [_] (swap! closes inc)))
+        params (merge {:connection "jdbc:fixture" :query ["select"] :fetch-size 3} options)]
+    (try
+      (with-redefs [sut/prep-connection   (constantly conn)
+                    jdbc/plan             (fn [c q opts]
+                                            (is (identical? conn c))
+                                            (is (= ["select"] q))
+                                            (is (= (:fetch-size params) (:fetch-size opts)))
+                                            rows)
+                    sut/get-columns-types (fn [_ prefix?]
+                                            (is (= (get params :prefix-table? true) prefix?))
+                                            {:day Types/DATE})
+                    sut/record->map       identity]
+        (sut/make-query params))
+      (finally (is (= 1 @closes))))))
+
+
+(deftest jdbc-detaches-cells-before-advancing-the-result-set
+  (doseq [n [1 2 3]]
+    (let [values (mapv str (range 201))
+          rows   (mapv (fn [id] {:id id :tags (tf/single-use-input values)}) (range n))]
+      (stream/with-resources
+       (let [output  (query-rows rows {:fetch-size 2})
+             records (if (< n 2) output (stream/rows output))]
+         (is (= (range n) (mapv :id records)))
+         (is (= (repeat n values) (mapv #(vec (:tags %)) records)))
+         (is (= (repeat n values) (mapv #(vec (:tags %)) records))))))))
+
+
+(deftest jdbc-cell-failure-precedes-statement-and-connection-cleanup
+  (let [events  (atom [])
+        primary (ex-info "cell" {})
+        cleanup (ex-info "connection" {})
+        cell    (stream/managed-seq #(eduction (map (fn [_] (swap! events conj :read) (throw primary))) [1])
+                                    {}
+                                    #(swap! events conj :cell-close))
+        conn    (reify
+                 Connection
+                 (close [_] (swap! events conj :connection-close) (throw cleanup)))
+        plan    (reify
+                 clojure.lang.IReduceInit
+                 (reduce [_ f init]
+                   (try (reduce f init [{:id 1 :tags ["ok"]} {:id 2 :tags cell}])
+                        (finally (swap! events into [:result-close :statement-close])))))]
+    (with-redefs [sut/prep-connection (constantly conn)
+                  jdbc/plan           (constantly plan)
+                  sut/record->map     identity]
+      (let [params {:connection "jdbc:fixture" :query ["select"] :fetch-size 2 :preserve-types? false}
+            error  (try (sut/make-query params)
+                        (catch Throwable t t))]
+        (is (identical? primary error))
+        (is (= [cleanup] (vec (.getSuppressed ^Throwable error))))
+        (is (= [:read :cell-close :result-close :statement-close :connection-close] @events))))))
+
+
+(deftest jdbc-fetch-boundaries-and-arrow-file-lifetime
+  (let [make-writer arrow/make-writer]
+    (doseq [n [0 2 3 4 6 7]]
+      (let [files (atom [])
+            rows  (mapv #(hash-map :id %) (range n))]
+        (with-redefs [arrow/make-writer (fn [file columns]
+                                          (swap! files conj file)
+                                          (make-writer file columns))]
+          (let [result (stream/with-resources
+                        (let [result (query-rows rows {})]
+                          (if (< n 3)
+                            (do (is (instance? LazySeq result))
+                                (is (= rows (vec result)))
+                                (is (empty? @files)))
+                            (do (is (= 1 (count @files)))
+                                (is (utils/ds-seq? result))
+                                (is (= (mapv count (partition-all 3 rows)) (mapv ds/row-count result)))
+                                (is (= (range n) (mapv :id (stream/rows result))))
+                                (stream/with-cursor [cur result] (is (some? (first cur))))
+                                (is (.exists ^File (first @files)))))
+                          result))]
+            (is (not-any? #(.exists ^File %) @files))
+            (stream/close! result)))))))
+
+
+(deftest jdbc-spill-honors-byte-budget-and-row-limit-independently-of-fetch-size
+  (let [rows  (mapv #(hash-map :id % :text (if (= % 2) (apply str (repeat 100 "x")) "a")) (range 7))
+        width (stream/estimated-bytes (first rows))]
+    (doseq [[target limit sizes] [[(* 2 width) 10 [2 1 2 2]] [4096 2 [2 2 2 1]]]]
+      (with-redefs [stream/byte-target target
+                    stream/row-limit   limit]
+        (stream/with-resources
+         (let [batches (query-rows rows {:fetch-size 7 :prefix-table? false})]
+           (is (= sizes (mapv ds/row-count batches)))
+           (is (= (range 7) (mapv :id (stream/rows batches))))))))))
+
+
+(deftest jdbc-failed-spill-closes-once-without-retrying-a-batch
+  (doseq [cause [:open :write :tail :conversion :close]]
+    (let [primary (ex-info "query failure" {})
+          cleanup (ex-info "writer close failure" {})
+          file    (atom nil)
+          writes  (atom [])
+          closes  (atom 0)
+          rows    (eduction (map (fn [i]
+                                   (when (and (= cause :conversion) (= i 3)) (throw primary))
+                                   {:id i}))
+                            (range 4))]
+      (with-redefs [arrow/make-writer
+                    (fn [target _]
+                      (reset! file target)
+                      (when (= cause :open) (throw primary))
+                      (reify
+                       arrow/PWriter
+                       (write [_ batch]
+                         (swap! writes conj (count batch))
+                         (when (or (= cause :write) (and (= cause :tail) (= (count batch) 1)))
+                           (throw primary)))
+
+                       Closeable
+                       (close [_]
+                         (swap! closes inc)
+                         (throw (if (= cause :close) primary cleanup)))))]
+        (is (identical? primary (try (query-rows rows {}) (catch Throwable t t))) (name cause))
+        (is (= (case cause
+                 :open []
+                 (:write :conversion) [3]
+                 [3 1])
+               @writes))
+        (is (= (if (= :open cause) 0 1) @closes))
+        (is (= (if (#{:open :close} cause) [] [cleanup]) (vec (.getSuppressed ^Throwable primary))))
+        (is (some? @file))
+        (when-let [^File target @file] (is (not (.exists target))))))))
+
+
+(deftest jdbc-json-spill-closes-at-eof-on-error-and-on-abandonment
+  (let [reader io/reader
+        rows   (mapv #(hash-map :id % :nested {:v %} :day "2024-01-02") (range 5))]
+    (doseq [mode [:eof :explicit :scope :error]]
+      (let [file (atom nil)]
+        (with-redefs [io/reader (fn [path & opts]
+                                  (reset! file path)
+                                  (apply reader path opts))]
+          (let [result (stream/with-resources
+                        (let [values (try (query-rows (if (= mode :error) (assoc-in rows [4 :day] "bad") rows)
+                                                      {:preserve-types? true})
+                                          (catch java.time.format.DateTimeParseException _ ::eager))]
+                          (when (is (sequential? values))
+                            (is (nil? @file) "Constructing a fallback result should not open a reader.")
+                            (is (:collet.arrow/skip-conversion? (meta values)))
+                            (is (= (LocalDate/parse "2024-01-02") (:day (first values))))
+                            (case mode
+                              :scope (is (.exists ^File @file))
+                              :explicit (stream/close! values)
+                              :error (is (thrown? java.time.format.DateTimeParseException (doall values)))
+                              :eof (is (= (range 5) (mapv :id values))))
+                            (when-not (= :scope mode) (is (not (.exists ^File @file)))))
+                          values))]
+            (is (not (.exists ^File @file)))
+            (stream/close! result)))))))
+
+
+(deftest jdbc-interrupted-query-releases-its-spill
+  (let [make-writer arrow/make-writer
+        target      (atom nil)
+        rows        (eduction (map (fn [id]
+                                     (when (= id 3) (.interrupt (Thread/currentThread)))
+                                     {:id id}))
+                              (range 6))]
+    (with-redefs [arrow/make-writer (fn [file columns]
+                                      (reset! target file)
+                                      (make-writer file columns))]
+      (try
+        (is (thrown? InterruptedException (query-rows rows {})))
+        (finally (Thread/interrupted))))
+    (is (some? @target))
+    (is (not (.exists ^File @target)))))
+
+
+(deftest jdbc-json-spill-aborts-on-write-or-reader-open-failure
+  (doseq [mode [:write :read]]
+    (let [writer  io/writer
+          append  sut/append-row-to-file
+          failure (ex-info "JSON spill failed" {})
+          file    (atom nil)
+          out     (atom nil)]
+      (with-redefs [io/writer              (fn [path & opts]
+                                             (let [w (apply writer path opts)]
+                                               (when (instance? File path)
+                                                 (reset! file path)
+                                                 (reset! out w))
+                                               w))
+                    io/reader              (fn [& _] (throw failure))
+                    sut/append-row-to-file (fn [w row]
+                                             (if (= mode :write) (throw failure) (append w row)))]
+        (is (identical? failure
+                        (try (first (query-rows (repeat 4 {:nested {:id 1}}) {}))
+                             (catch Throwable t t))))
+        (is (thrown? java.io.IOException (.write ^java.io.Writer @out "closed")))
+        (is (not (.exists ^File @file)))))))
+
+
+(deftest jdbc-json-reuses-one-writer-across-batches
+  (let [rows      (mapv #(hash-map :id % :nested {:text "a\nb / ξ \"x\""}) (range 7))
+        writer-fn charred/json-writer-fn
+        opens     (atom 0)]
+    (with-redefs [charred/json-writer-fn (fn [opts]
+                                           (let [open (writer-fn opts)]
+                                             (fn [out]
+                                               (swap! opens inc)
+                                               (open out))))]
+      (stream/with-resources
+       (is (= rows (vec (query-rows rows {})))))
+      (is (= 1 @opens)))))
+
+
+(deftest jdbc-json-restores-null-temporal-values
+  (let [rows [{:day "2024-01-02" :nested {:v 1}} {:day nil} {:day "2024-01-03"}]]
+    (stream/with-resources
+     (is (= [(LocalDate/parse "2024-01-02") nil (LocalDate/parse "2024-01-03")]
+            (mapv :day (query-rows rows {:preserve-types? true})))))))
 
 
 (deftest ^:integration jdbc-make-query-test
@@ -331,7 +605,8 @@
                                                                            :from   :data-types}}}]}]})
             run      (tf/run-pipeline! pipeline {:connection connection-map})
             datasets (:query run)
-            columns  (-> datasets meta :arrow-columns)]
+            columns  (stream/schema datasets)]
+        (is (= :done (:run/status run)) (pr-str (:run/error run)))
         (is (= 1 (count datasets)))
         (is (utils/ds-seq? datasets))
         (is (= [22] (map ds/row-count datasets)))
@@ -344,7 +619,7 @@
                 :timestamp_col (LocalDateTime/parse "2024-04-22T21:01:03")}
                (-> (first datasets)
                    (ds/row-at 0)
-                   (collet.arrow/prep-record columns))))))
+                   (arrow/prep-record columns))))))
 
     (testing "writing results into json"
       (let [pipeline (collet/compile-pipeline
@@ -367,7 +642,8 @@
                                                                            :from   :data-types}}}]}]})
             run      (tf/run-pipeline! pipeline {:connection connection-map})
             result   (:query run)]
-        (is (instance? LazySeq result))
+        (is (sequential? result))
+        (is (stream/managed? result))
         (is (= 22 (count result)))
         (is (= {:id            1
                 :bool_col      true
@@ -402,7 +678,8 @@
                                                                              :from   :data-types}}}]}]})
             run      (tf/run-pipeline! pipeline {:connection connection-map})
             result   (:query run)]
-        (is (instance? LazySeq result))
+        (is (sequential? result))
+        (is (stream/managed? result))
         (is (= 22 (count result)))
         (is (= {:id            1
                 :bool_col      true
@@ -543,3 +820,13 @@
                result))))
 
     (tc/stop! mysql)))
+
+
+(deftest jdbc-inferred-spill-rejects-loss-after-the-first-fetch
+  (doseq [[row reason] [[{:id 4 :text "a" :late 42} :unexpected-field]
+                        [{:id 4 :text 1} :mixed-values]]]
+    (stream/with-resources
+     (is (= reason
+            (try (query-rows (conj (vec (repeat 3 {:id 1 :text "a"})) row) {})
+                 :published
+                 (catch clojure.lang.ExceptionInfo e (:reason (ex-data e)))))))))

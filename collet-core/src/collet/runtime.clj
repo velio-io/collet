@@ -2,15 +2,18 @@
   (:require
    [collet.arrow :as arrow]
    [collet.artifact :as artifact]
+   [collet.schema :as schema]
    [collet.store :as store]
    [collet.store.datalevin :as datalevin]
+   [collet.stream :as stream]
    [collet.utils :as utils]
    [com.brunobonacci.mulog :as ml]
    [tech.v3.dataset :as ds]
    [weavejester.dependency :as dep])
   (:import
-   [clojure.lang IDeref ILookup]
+   [clojure.lang ExceptionInfo IDeref ILookup IteratorSeq RT]
    [java.io File]
+   [java.util UUID]
    [java.util.concurrent ExecutorService Executors Future FutureTask TimeUnit]))
 
 
@@ -30,80 +33,70 @@
    (.-columns arrow-task-result)))
 
 
-(def ^:private arrow-batch-size 4096)
-
-
-(defn- batch-candidate?
-  [batch]
-  (or (ds/dataset? batch)
-      (sequential? batch)))
-
-
-(defn- nonempty-batch?
-  [batch]
-  (and (batch-candidate? batch)
-       (pos? (arrow/get-batch-size batch))))
-
-
-(defn- record-batch?
-  [batch]
-  (or (ds/dataset? batch)
-      (and (sequential? batch)
-           (let [row (first batch)]
-             (or (nil? row) (map? row))))))
-
-
-(defn- result-layout
-  [data]
-  (let [sampled-item (first (drop-while nil? (take 200 data)))
-        batches?     (record-batch? sampled-item)]
-    ;; An empty batch establishes batched shape but cannot supply schema
-    ;; metadata, so locate the first non-empty batch separately.
-    {:batches?    batches?
-     :first-batch (when batches?
-                    (first (filter nonempty-batch? data)))}))
-
-
 (defn- skip-arrow-conversion?
   [data]
   (true? (-> data meta :collet.arrow/skip-conversion?)))
 
 
-(defn- result-schema
-  [data batches? first-batch]
-  (let [explicit-schema (or (-> data meta :arrow-columns)
-                            (-> first-batch meta :arrow-columns))]
-    (if explicit-schema
-      (arrow/normalize-schema explicit-schema)
-      (let [records (if batches?
-                      (mapcat #(if (ds/dataset? %) (ds/rows %) %) data)
-                      data)
-            inference-candidate?
-            (if-some [record (first (remove nil? (take 200 records)))]
-              (map? record)
-              true)]
-        (when inference-candidate?
-          (arrow/infer-schema! records))))))
+(defn- logical-rows [batch decode]
+  (if (ds/dataset? batch)
+    (let [decode (or decode
+                     (arrow/input-decoder (stream/schema batch) (stream/physical? batch)))]
+      (cond->> (ds/rows batch) decode (map decode)))
+    batch))
+
+
+(defn- advancing-reducer [items]
+  ;; A callback that captures a LazySeq pins every consumed element.
+  ;; Keep only its moving iterator and pull a single element at a time.
+  (if (seq? items)
+    (let [it (RT/iter items)]
+      (fn [rf init] (reduce rf init (IteratorSeq/create it))))
+    (fn [rf init] (reduce rf init items))))
+
+
+(defn- emit-rows! [emit! rows columns]
+  (doseq [chunk (stream/chunks (RT/iter rows) stream/row-limit)]
+    (emit! (cond-> chunk columns (vary-meta stream/schema-meta columns)))))
 
 
 (defn- write-arrow-result!
-  [task-name data schema batches?]
-  (let [file ^File (File/createTempFile (name task-name) ".arrow")]
-    (.deleteOnExit file)
-    (with-open [writer (arrow/make-writer file schema)]
-      (if batches?
-        (doseq [batch data
-                :when (nonempty-batch? batch)]
-          (arrow/write writer batch))
-        (doseq [batch (partition-all arrow-batch-size data)
-                :when (nonempty-batch? batch)]
-          (arrow/write writer batch))))
+  [task-name cursor {:keys [columns physical? batches inferred?]}]
+  (let [decode (arrow/input-decoder columns physical?)
+        consume (advancing-reducer batches)
+        {:keys [file schema]}
+        (stream/collect!
+         (fn [_] (arrow/open-spill! (str "collet-" (name task-name)) columns inferred?))
+         (fn [emit!]
+           (emit! [])
+           ;; Preserve the boundaries of incoming batches.
+           (consume (fn [_ batch]
+                      (emit-rows! emit! (logical-rows batch decode) (stream/replacement-schema batch)))
+                    nil)
+           ;; A close failure must still abort the uncommitted spill.
+           (stream/close! cursor)))]
+    (.deleteOnExit ^File file)
     (ArrowTaskResult. task-name schema file)))
+
+
+(defn- arrow-result [task-name input]
+  (let [{:keys [shape data]} (stream/classify-input input)]
+    (if (= shape :value)
+      (doall data)
+      (stream/with-cursor [cur (if (= shape :rows) (with-meta [data] (meta data)) data)]
+        (stream/call-with-writer-samples
+         (fn [tails]
+           (let [resolved (arrow/infer-batches (stream/discover-batches cur) tails)]
+             (if (:columns resolved)
+               (write-arrow-result! task-name cur resolved)
+               ;; An untyped empty traversal is exhausted. Returning the input
+               ;; here would reopen a view on the next read.
+               []))))))))
 
 
 (defn handle-task-result
   [task-name data {:keys [use-arrow keep-result]}]
-  (if (not (sequential? data))
+  (if (not (or (sequential? data) (ds/dataset? data)))
     (when keep-result
       data)
     ;; process as a sequence
@@ -111,11 +104,7 @@
       (and keep-result use-arrow)
       (if (skip-arrow-conversion? data)
         (doall data)
-        (let [{:keys [batches? first-batch]} (result-layout data)
-              schema (result-schema data batches? first-batch)]
-          (if schema
-            (write-arrow-result! task-name data schema batches?)
-            (doall data))))
+        (arrow-result task-name data))
 
       keep-result
       (doall data)
@@ -169,7 +158,20 @@
    on-task-skipped])
 
 
-(declare deref-run read-output)
+(declare deref-run)
+
+
+(defn- lookup-artifact [ctx {:output/keys [artifact materialize?]}]
+  (let [source (artifact/read-artifact (:artifact-dir ctx) artifact)]
+    (if materialize?
+      ;; Preserve dataset lookup without retaining exhausted cells or a
+      ;; second copy of the output for the whole lifetime of the run.
+      (stream/call-with-close
+       source
+       (fn [handle]
+         (stream/with-cursor [cur handle]
+           (vary-meta (apply ds/concat-inplace (seq cur)) stream/schema-meta (stream/schema handle)))))
+      source)))
 
 
 (deftype Run [ctx id]
@@ -182,29 +184,14 @@
     (.valAt this key nil))
 
   (valAt [_ key not-found]
-    (cond
-      (= key :run/id)
+    (if (= key :run/id)
       id
-
-      :else
-      (if-let [runtime (get @(:runs ctx) id)]
-        (if (contains? @(:results runtime) key)
-          (let [output (get @(:results runtime) key)]
-            (cond
-              (and (map? output) (contains? output :output/value))
-              (:output/value output)
-
-              (and (map? output) (:output/artifact output))
-              (artifact/read-artifact (:artifact-dir ctx)
-                                      (:output/artifact output))
-
-              (and (map? output) (:output/ref output))
-              (read-output ctx output)
-
-              :else
-              not-found))
-          not-found)
-        not-found))))
+      (let [results (:results (get @(:runs ctx) id))
+            output  (when results (get @results key))]
+        (cond
+          (contains? output :output/value) (:output/value output)
+          (:output/artifact output) (lookup-artifact ctx output)
+          :else not-found)))))
 
 
 (defn- run-context
@@ -335,14 +322,19 @@
              :type    (some-> root
                               class
                               .getName)}
-      (:action data) (assoc :action (:action data)))))
+      (:action data) (assoc :action (:action data))
+      (:code data) (assoc :code (:code data))
+      (:collet.error/type data) (assoc :code (:collet.error/type data))
+      (= :collet.error/arrow-invalid-value (:collet.error/type data))
+      (merge (select-keys data [:path :expected :actual-class :reason :hint])))))
 
 
 (defn- safe-callback
   [callback task]
   (when (fn? callback)
     (try
-      (callback task)
+      (binding [stream/*resources* nil]
+        (callback task))
       (catch Throwable error
         (ml/log :collet/task-callback-failed
                 :task (:task/name task)
@@ -373,13 +365,15 @@
                 :message (ex-message error))))))
 
 
-(defn- deliver-run!
-  [ctx run-id run]
+(defn- log-run-state! [ctx run]
+  (ml/with-context (:trace (get @(:runs ctx) (:run/id run)))
+                   (ml/log :collet/run-state :run-id (:run/id run) :status (:run/status run))))
+
+
+(defn- deliver-run! [ctx run-id run]
   (when-let [runtime (get @(:runs ctx) run-id)]
-    (swap! (:runs ctx)
-      update
-      run-id
-      #(select-keys % completed-runtime-keys))
+    (log-run-state! ctx run)
+    (swap! (:runs ctx) update run-id #(select-keys % completed-runtime-keys))
     (deliver (:completion runtime) {:run run})))
 
 
@@ -387,12 +381,13 @@
   [ctx run-id run-changes]
   (let [runtime             (get @(:runs ctx) run-id)
         retained-task-names (keep-state-task-names runtime)
-        retained-task-ids   (into #{}
-                                  (keep (fn [task]
-                                          (when (contains? retained-task-names
-                                                           (:task/name task))
-                                            (:task/id task))))
-                                  (store/get-task-runs (:store ctx) run-id))
+        retained-task-ids   (if (seq retained-task-names)
+                              (into #{}
+                                    (keep (fn [task]
+                                            (when (contains? retained-task-names (:task/name task))
+                                              (:task/id task))))
+                                    (store/get-task-runs (:store ctx) run-id))
+                              #{})
         {:keys [run released-artifacts]}
         (store/finalize-run! (:store ctx)
                              run-id
@@ -403,17 +398,6 @@
     (deliver-run! ctx run-id run)))
 
 
-(defn- release-context-artifacts!
-  [ctx run-id runtime]
-  (when (or (nil? (:task-futures runtime))
-            (empty? @(:task-futures runtime)))
-    (let [{:keys [released-artifacts]}
-          (store/finalize-run! (:store ctx) run-id {} #{})]
-      (when-let [results (:results runtime)]
-        (reset! results {}))
-      (delete-released-artifacts! ctx run-id released-artifacts))))
-
-
 (defn- infrastructure-failure!
   [ctx run-id error]
   (when-let [runtime (get @(:runs ctx) run-id)]
@@ -422,7 +406,9 @@
     (let [failure {:message "Pipeline persistence failed."
                    :type    (some-> error
                                     class
-                                    .getName)}]
+                                    .getName)
+                   :cause   (sanitized-error error nil)}]
+      (ml/log :collet/persistence-failed :run-id run-id :error failure)
       (try
         (let [run (store/update-run! (:store ctx)
                                      run-id
@@ -459,43 +445,30 @@
 
 
 (defn- input-output-refs
-  [ctx run-id task]
-  (let [tasks-by-name (durable-tasks-by-name ctx run-id)]
-    (mapv
-     (fn [input]
-       (let [source-task (get tasks-by-name input)
-             output-ref  (:task/output source-task)
-             output      (when output-ref
-                           {:output/ref output-ref})]
-         (when-not source-task
-           (throw (ex-info "Missing durable task input."
-                           {:collet.error/type :collet.error/missing-task-input
-                            :task              (:name task)
-                            :input             input})))
-         (when-not output
-           (throw (ex-info "Completed task has no durable output."
-                           {:collet.error/type :collet.error/missing-task-output
-                            :task              (:name task)
-                            :input             input})))
-         output))
-     (:inputs task))))
+  [task tasks-by-id]
+  (into {}
+        (map (fn [input-id]
+               (let [input-task (get tasks-by-id input-id)]
+                 [(:task/name input-task) (:task/output input-task)])))
+        (:task/inputs task)))
 
 
 (defn- task-inputs
-  [ctx task output-refs]
-  (zipmap (:inputs task)
-          (map #(read-output ctx %)
-               output-refs)))
-
-
-(defn- record-sequence?
-  [data schema-override]
-  (or schema-override
-      (-> data meta :arrow-columns)
-      (ds/dataset? data)
-      (let [sampled-item (first (drop-while nil? (take 200 data)))]
-        (or (ds/dataset? sampled-item)
-            (map? sampled-item)))))
+  [ctx task input-refs]
+  (let [inputs (:inputs task)
+        refs   (mapv (fn [input]
+                       (if-let [entry (find input-refs input)]
+                         (or (val entry)
+                             (throw (ex-info "Completed task has no durable output."
+                                             {:collet.error/type :collet.error/missing-task-output
+                                              :task              (:name task)
+                                              :input             input})))
+                         (throw (ex-info "Missing durable task input."
+                                         {:collet.error/type :collet.error/missing-task-input
+                                          :task              (:name task)
+                                          :input             input}))))
+                     inputs)]
+    (zipmap inputs (map #(read-output ctx %) refs))))
 
 
 (defn- non-durable-output!
@@ -504,79 +477,238 @@
                   (assoc data :collet.error/type :collet.error/non-durable-output))))
 
 
-(defn- write-dataset-output!
-  [task-name data schema-override]
-  (let [source data
-        data   (if (ds/dataset? data) [data] data)
-        {:keys [batches? first-batch]} (result-layout data)
-        schema (or (some-> schema-override
-                           arrow/normalize-schema)
-                   (result-schema data batches? first-batch))]
-    (when (skip-arrow-conversion? source)
-      (non-durable-output!
-       "A retained record dataset cannot skip Arrow conversion."
-       {:task task-name}))
-    (when-not schema
-      (non-durable-output!
-       "A retained record dataset needs an explicit :arrow-columns schema."
-       {:task task-name}))
-    (write-arrow-result! task-name data schema batches?)))
+(defn- stream-output!
+  "Keep scalar results in memory. Resolve a record schema only on the first
+  flush, including an empty result whose schema arrives during traversal."
+  [task-name schema-override read-source-schema cursor reduce-rows]
+  (let [kind   (volatile! (when schema-override :dataset))
+        open   (fn [batch]
+                 (let [declared (or schema-override (read-source-schema))]
+                   (arrow/open-spill! (str "collet-" (name task-name))
+                                      (or declared (schema/infer batch))
+                                      (nil? declared))))
+        output (stream/collect!
+                open
+                (fn [emit!]
+                  (let [rows (stream/buffered-rows!
+                              emit!
+                              {:first-limit schema/sample-limit
+                               :sample?     #(not (or schema-override (read-source-schema)))}
+                              (fn [append init]
+                                (reduce-rows
+                                 (fn
+                                   ([acc rows columns]
+                                    ;; Keep a late replacement out of adjacent declared batches.
+                                    (let [acc (append acc)]
+                                      (emit-rows! emit! rows columns)
+                                      acc))
+                                   ([acc row]
+                                    (when (and (nil? @kind) (or cursor (some? row)))
+                                      ;; Inside a batch every item is a record, including
+                                      ;; an invalid nil that must reach schema validation.
+                                      (vreset! kind (if (or cursor (map? row)) :dataset :scalar)))
+                                    (if (= :dataset @kind)
+                                      (append acc row)
+                                      (conj! acc row))))
+                                 init)))]
+                    (if (or (= :dataset @kind) (read-source-schema))
+                      (do (emit! rows)
+                          (when cursor (stream/close! cursor)))
+                      rows))))]
+    (if-let [file (:file output)]
+      {:output/kind :dataset :output/file file :output/schema (:schema output)}
+      {:output/kind :scalar :output/value output})))
 
 
-(defn- format-task-output
-  [runtime task result]
-  (let [result             (if (-> result
-                                   meta
-                                   :iteration)
-                             (seq result)
-                             result)
-        sequential-result? (sequential? result)
-        state-format       (:state-format task)
-        formatted          (cond
-                             (and sequential-result? (= state-format :latest))
-                             (last result)
+(defn- reduce-flat [accept acc item path]
+  (cond
+    (ds/dataset? item)
+    (throw (ex-info "A flattened task output contains a nested dataset batch."
+                    {:collet.error/type :collet.error/arrow-invalid-value
+                     :path              path
+                     :expected          "row map"
+                     :actual-class      "dataset batch"
+                     :reason            :nested-dataset-batch
+                     :hint              "Emit rows before flattening, for example with collet.stream/rows."}))
+    (sequential? item)
+    (loop [acc   acc
+           index 0
+           items (seq item)]
+      (if items
+        (recur (reduce-flat accept acc (first items) (conj path index))
+               (inc index)
+               (next items))
+        acc))
 
-                             (and sequential-result? (= state-format :flatten))
-                             (flatten result)
+    :else (accept acc item)))
 
-                             :else
-                             result)
-        keep-result        (or (:keep-state task)
-                               (has-dependants? (:name task) (:graph runtime)))
-        schema-override    (get-in task [:spec :arrow-columns])
-        record-dataset?    (and (or (sequential? formatted)
-                                    (ds/dataset? formatted))
-                                (record-sequence? formatted schema-override))]
-    (if keep-result
-      (do
-        (when (and record-dataset?
-                   (skip-arrow-conversion? formatted))
-          (non-durable-output!
-           "A retained record dataset cannot skip Arrow conversion."
-           {:task (:name task)}))
-        (if (and (get-in runtime [:pipeline :use-arrow])
-                 record-dataset?)
-          (let [arrow-result (write-dataset-output! (:name task)
-                                                    formatted
-                                                    schema-override)]
-            (cond-> {:output/kind   :dataset
-                     :output/file   (.-file ^ArrowTaskResult arrow-result)
-                     :output/schema (.-columns ^ArrowTaskResult arrow-result)}
-              ;; Preserve the existing in-process surface for actions that
-              ;; naturally return one TMD dataset. It is cached only after the
-              ;; durable completion transaction below; task inputs always read
-              ;; the artifact instead.
-              (ds/dataset? formatted)
-              (assoc :output/live-value formatted)))
-          {:output/kind  :scalar
-           :output/value (handle-task-result (:name task)
-                                             formatted
-                                             {:use-arrow   false
-                                              :keep-result true})}))
-      {:output/kind  :transient
-       :output/value (if sequential-result?
-                       (doall formatted)
-                       formatted)})))
+
+(defn- flattened-iterator-output [task result]
+  (let [output-columns (some-> (get-in task [:spec :arrow-columns])
+                               schema/normalize
+                               schema/public)
+        decode         (arrow/input-decoder (stream/schema result) (stream/physical? result))]
+    (stream/call-with-writer-samples
+     (fn [_]
+       (stream-output! (:name task)
+                       output-columns
+                       #(schema/complete (stream/schema result))
+                       nil
+                       (fn [accept init]
+                         (transduce (map-indexed vector)
+                                    (completing
+                                     (fn [acc [index item]]
+                                       (if (ds/dataset? item)
+                                         (reduce accept acc (logical-rows item decode))
+                                         (reduce-flat accept acc item [index]))))
+                                    init
+                                    result)))))))
+
+
+(defn- write-batches! [task-name data output-columns]
+  (stream/with-cursor [cursor data]
+    (stream/call-with-writer-samples
+     (fn [tails]
+       (let [{:keys [columns physical? batches]} (arrow/batch-input cursor output-columns cursor tails)
+             consume (advancing-reducer batches)
+             decode  (arrow/input-decoder columns physical?)]
+         (stream-output! task-name
+                         output-columns
+                         (constantly columns)
+                         cursor
+                         (fn [accept init]
+                           (consume (fn [acc batch]
+                                      (let [rows (logical-rows batch decode)]
+                                        (if-let [late (when-not output-columns (stream/replacement-schema batch))]
+                                          (accept acc rows late)
+                                          (reduce accept acc rows))))
+                                    init))))))))
+
+
+(defn- write-dataset-output! [task-name shape data schema-override]
+  (let [output-columns (some-> schema-override
+                               schema/normalize
+                               schema/public)]
+    (cond
+      (= shape :batches) (write-batches! task-name data output-columns)
+      (and (nil? output-columns) (:iteration (meta data)) (::schema/mapped? (stream/schema data)))
+      ;; Keep the batch hint next to its row until the ordinary mapped
+      ;; writer freezes the sample. Mapper still pulls only one row ahead.
+      (let [metadata (meta data)]
+        (write-batches! task-name (map #(with-meta [%] (stream/schema-meta {} (stream/metadata-schema metadata))) data) nil))
+      (stream/managed? data) (write-batches! task-name (with-meta [data] (meta data)) output-columns)
+      :else
+      (let [metadata (meta data)]
+        (stream/call-with-writer-samples
+         (fn [_]
+           (stream-output! task-name
+                           output-columns
+                           #(schema/complete (stream/metadata-schema metadata))
+                           nil
+                           (advancing-reducer data))))))))
+
+
+(defn- retained-dataset [dataset output override]
+  ;; The materialized result bypasses the artifact reader. Reuse the
+  ;; exported description unless the writer projected a different shape.
+  (if-let [columns (stream/schema dataset)]
+    (let [public (if override (schema/public columns) (:output/schema output))]
+      (if (identical? columns public) dataset (vary-meta dataset stream/schema-meta public)))
+    dataset))
+
+
+(defn- format-sequence-output
+  [task result keep-result? use-arrow?]
+  (let [result               (if (:iteration (meta result)) (with-meta (or (seq result) ()) (meta result)) result)
+        formatted            (if (sequential? result)
+                               (case (:state-format task)
+                                 :latest (last result)
+                                 :flatten (flatten result)
+                                 result)
+                               result)
+        schema-override      (get-in task [:spec :arrow-columns])
+        skip?                (skip-arrow-conversion? formatted)
+        {:keys [shape data]} (if (and keep-result? (or use-arrow? skip?))
+                               (stream/classify-input formatted)
+                               {:shape :value :data formatted})
+        records?             (and keep-result?
+                                  (or (not= shape :value)
+                                      (and schema-override (sequential? data))))]
+    (when (and skip? records?)
+      (non-durable-output! "A retained record dataset cannot skip Arrow conversion." {:task (:name task)}))
+    (if (and use-arrow? records?)
+      ;; Keep only a materialized dataset for lookup, never a lazy input head.
+      (let [dataset (when (ds/dataset? data) data)
+            replay? (and dataset (stream/deferred-cells? dataset))
+            output  (write-dataset-output! (:name task) shape data schema-override)]
+        (cond
+          (not (and dataset (= :dataset (:output/kind output)))) output
+          replay? (assoc output :output/materialize? true)
+          :else (assoc output :output/value (retained-dataset dataset output schema-override))))
+      {:output/kind  (if keep-result? :scalar :transient)
+       :output/value (if (sequential? data) (doall data) data)})))
+
+
+(defn- format-task-output [runtime task result]
+  (try
+    (let [iteration?   (:iteration (meta result))
+          use-arrow?   (get-in runtime [:pipeline :use-arrow])
+          keep-result? (or (:keep-state task) (has-dependants? (:name task) (:graph runtime)))]
+      (cond
+        (and iteration? (= :latest (:state-format task)))
+        (format-sequence-output (dissoc task :state-format)
+                                (reduce (fn [_ item] item) nil result)
+                                keep-result?
+                                use-arrow?)
+
+        (and iteration? keep-result? use-arrow? (= :flatten (:state-format task)))
+        (flattened-iterator-output task result)
+
+        :else
+        (format-sequence-output task result keep-result? use-arrow?)))
+    (catch ExceptionInfo e
+      (if (= :collet.error/arrow-invalid-value (:collet.error/type (ex-data e)))
+        (let [spec   (:spec task)
+              path   (:return spec)
+              action (or (when (and (vector? path) (= :state (first path))) (second path))
+                         (:name (last (:actions spec))))]
+          (throw (ex-info (ex-message e) (merge {:task (:name task) :action action} (ex-data e)) e)))
+        (throw e)))))
+
+
+(defn scratch-output!
+  "Apply normal task handoff in an owned transient artifact area, without Store writes."
+  [artifact-dir pipeline task result]
+  (let [retained? (or (:keep-state task) (some #(some #{(:name task)} (:inputs %)) (:tasks pipeline)))
+        output    (format-task-output {:pipeline (update pipeline :use-arrow #(if (nil? %) true %)) :graph (dep/graph)}
+                                      (assoc task
+                                        :spec (or (:spec task) task)
+                                        :keep-state retained?)
+                                      result)]
+    (try
+      (let [publication (when (#{:dataset :scalar} (:output/kind output))
+                          (artifact/publish-output! artifact-dir (UUID/randomUUID) (UUID/randomUUID) output))
+            artifact    (:artifact publication)
+            value       (:output/value output)
+            reader      (if artifact
+                          (stream/reader-factory #(artifact/read-artifact artifact-dir artifact)
+                                                 #(artifact/delete-artifacts! artifact-dir [artifact]))
+                          (stream/reader-factory (constantly value)
+                                                 #(when (stream/managed? value) (stream/close! value))))]
+        (cond-> {:artifact-dir   artifact-dir
+                 :reader         reader
+                 :representation (if (= :dataset (:output/kind output)) "dataset-batches" "value")}
+          publication (assoc :artifact artifact)
+          (nil? publication) (assoc :value value)))
+      (finally (when-let [file (:output/file output)] (.delete ^File file))))))
+
+
+(defn read-scratch-output [output]
+  ((:reader output)))
+
+
+(defn close-scratch-output! [output]
+  (stream/close! (:reader output)))
 
 
 (defn- handle-task-error!
@@ -612,90 +744,108 @@
             (safe-callback (:on-task-error ctx) task')))))))
 
 
+(defn- complete-run-task!
+  [ctx run-id runtime {task-name :name task-id :task/id} retry-count output]
+  (try
+    (if (= :stopped (:run/status (store/get-run (:store ctx) run-id)))
+      (store/update-task! (:store ctx)
+                          task-id
+                          {:task/status      :interrupted
+                           :task/finished-at (System/currentTimeMillis)})
+      (let [publication (when (#{:dataset :scalar} (:output/kind output))
+                          (artifact/publish-output! (:artifact-dir ctx) run-id task-id output))
+            task'       (store/complete-task!
+                         (:store ctx)
+                         task-id
+                         (cond-> {:task/status      :completed
+                                  :task/retry-count retry-count
+                                  :task/outcome     :computed
+                                  :task/finished-at (System/currentTimeMillis)}
+                           publication
+                           (merge publication
+                                  {:task/output-records (get-in publication [:artifact :artifact/records])
+                                   :task/output-bytes   (get-in publication [:artifact :artifact/bytes])})))]
+        ;; A dependant resolves the artifact reference after the completion transaction.
+        (swap! (:results runtime)
+          assoc
+          task-name
+          (if (contains? output :output/value)
+            {:output/value (:output/value output)}
+            (cond-> {:output/artifact (:artifact publication)}
+              (:output/materialize? output) (assoc :output/materialize? true))))
+
+        (safe-callback (:on-task-complete ctx) task')))
+    (finally
+     (when-let [file (:output/file output)]
+       (.delete ^File file)))))
+
+
 (defn- execute-run-task!
-  [ctx run-id task]
-  (let [runtime   (get @(:runs ctx) run-id)
-        task-name (:name task)
-        config    (:config runtime)
-        outcome   (try
-                    (let [input-refs (input-output-refs ctx run-id task)
-                          task-ctx   {:config config
-                                      :state  {}
-                                      :inputs (task-inputs ctx task input-refs)
-                                      :store  (:store ctx)}]
-                      {:output (->> ((:task-fn task) task-ctx)
-                                    (format-task-output runtime task))})
-                    (catch Throwable error
-                      {:error error}))]
+  [ctx run-id task input-refs]
+  (let [runtime     (get @(:runs ctx) run-id)
+        task-name   (:name task)
+        retry-count (atom 0)]
     (try
-      (if-let [error (:error outcome)]
-        (handle-task-error! ctx run-id task error)
-        (let [output (:output outcome)]
-          (if (= :stopped (:run/status (store/get-run (:store ctx) run-id)))
-            (store/update-task! (:store ctx)
-                                (:task/id task)
-                                {:task/status      :interrupted
-                                 :task/finished-at (System/currentTimeMillis)})
-            (let [publication (when (#{:dataset :scalar} (:output/kind output))
-                                (artifact/publish-output! (:artifact-dir ctx)
-                                                          run-id
-                                                          (:task/id task)
-                                                          output))
-                  task'       (store/complete-task!
-                               (:store ctx)
-                               (:task/id task)
-                               (cond-> {:task/status      :completed
-                                        :task/outcome     :computed
-                                        :task/finished-at (System/currentTimeMillis)}
-                                 publication
-                                 (merge publication)))]
-              ;; A dependant can only resolve this after the completion
-              ;; transaction has made its output reference durable. Terminal
-              ;; results without dependants remain process-local and create no
-              ;; artifact.
-              (swap! (:results runtime)
-                assoc
-                task-name
-                (if publication
-                  (if (= :scalar (:output/kind output))
-                    (assoc (:output publication)
-                      :output/value
-                      (:output/value output))
-                    (cond-> (assoc (:output publication)
-                              :output/artifact
-                              (:artifact publication))
-                      (:output/live-value output)
-                      (assoc :output/value (:output/live-value output))))
-                  output))
-              (safe-callback (:on-task-complete ctx) task')))))
+      ;; Publication and completion callbacks can still consume live task output.
+      (stream/with-resources
+       (let [outcome (try
+                       (let [trace    (assoc (:trace runtime)
+                                        :run-id run-id
+                                        :task-id (:task/id task)
+                                        :task task-name
+                                        :pipeline (get-in runtime [:pipeline :name])
+                                        :version (get-in runtime [:pipeline :version]))
+                             task-ctx {:config          (:config runtime)
+                                       :collet/on-retry (fn []
+                                                          (let [n (swap! retry-count inc)]
+                                                            (store/update-task! (:store ctx) (:task/id task) {:task/retry-count n})))
+                                       :state           {}
+                                       :inputs          (task-inputs ctx task input-refs)
+                                       :store           (:store ctx)}]
+                         (ml/with-context trace
+                                          {:output (->> ((:task-fn task) task-ctx)
+                                                        (format-task-output runtime task))}))
+                       (catch Throwable error
+                         {:error error}))]
+         (if-let [error (:error outcome)]
+           (do (store/update-task! (:store ctx) (:task/id task) {:task/retry-count @retry-count})
+               (handle-task-error! ctx run-id task error))
+           (complete-run-task! ctx run-id runtime task @retry-count (:output outcome)))))
       (catch Throwable error
-        (infrastructure-failure! ctx run-id error))
-      (finally
-       (swap! (:task-futures runtime) dissoc task-name)))))
+        (infrastructure-failure! ctx run-id error)))))
 
 
 (defn- start-ready-task!
-  [ctx run-id task]
+  [ctx run-id {task-name :task/name task-id :task/id} input-refs]
   (let [runtime (get @(:runs ctx) run-id)
         task'   (store/update-task! (:store ctx)
-                                    (:task/id task)
+                                    task-id
                                     {:task/status :running
+                                     :task/retry-count 0
                                      :task/started-at
                                      (System/currentTimeMillis)})]
     (safe-callback (:on-task-start ctx) task')
-    (let [task-name (:task/name task)
-          future    (FutureTask.
-                     ^Runnable
-                     #(execute-run-task! ctx
-                                         run-id
-                                         (assoc (get (:tasks runtime) task-name)
-                                           :task/id (:task/id task)))
-                     nil)]
-      (swap! (:task-futures runtime) assoc task-name future)
+    (let [task (assoc (get (:tasks runtime) task-name) :task/id task-id)
+          task-futures (:task-futures runtime)
+          pending? (atom true)
+          unregister! #(swap! task-futures dissoc task-name)
+          ^FutureTask future
+          (proxy [FutureTask] [^Runnable #(execute-run-task! ctx run-id task input-refs) nil]
+            (done []
+              ;; Cancellation retires a queued task. Once the executor claims
+              ;; the task, it retires the entry after the task exits.
+              (when (compare-and-set! pending? true false)
+                (unregister!))))]
+      (swap! task-futures assoc task-name future)
       (try
-        (.execute ^ExecutorService (:executor ctx) future)
+        (.execute ^ExecutorService (:executor ctx)
+                  (fn []
+                    (when (compare-and-set! pending? true false)
+                      (try
+                        (.run future)
+                        (finally (unregister!))))))
         (catch Throwable error
-          (swap! (:task-futures runtime) dissoc task-name)
+          (.cancel future false)
           (throw error))))))
 
 
@@ -709,21 +859,16 @@
 
 
 (defn- schedule-ready-tasks!
-  [ctx run-id]
-  (let [runtime     (get @(:runs ctx) run-id)
-        tasks       (store/get-task-runs (:store ctx) run-id)
-        tasks-by-id (into {} (map (juxt :task/id identity)) tasks)
+  [ctx run-id tasks max-parallelism]
+  (let [tasks-by-id (into {} (map (juxt :task/id identity)) tasks)
         running     (count (filter #(= :running (:task/status %)) tasks))
-        available   (max 0
-                         (- (get-in runtime [:pipeline :max-parallelism])
-                            running))
-        ready       (when-not (aborting-task-failure? runtime tasks)
-                      (->> tasks
-                           (filter #(and (= :waiting (:task/status %))
-                                         (dependencies-met? % tasks-by-id)))
-                           (take available)))]
-    (run! #(start-ready-task! ctx run-id %) ready)
-    tasks))
+        available   (max 0 (- max-parallelism running))
+        ready       (->> tasks
+                         (filter #(and (= :waiting (:task/status %))
+                                       (dependencies-met? % tasks-by-id)))
+                         (take available))]
+    (doseq [task ready]
+      (start-ready-task! ctx run-id task (input-output-refs task tasks-by-id)))))
 
 
 (defn- run-scheduler!
@@ -752,22 +897,18 @@
               (recur))
 
             :else
-            (let [tasks (schedule-ready-tasks! ctx run-id)]
-              (cond
-                (aborting-task-failure? runtime tasks)
-                (do
-                  (Thread/sleep 50)
-                  (recur))
-
-                (and (all-completed? tasks)
-                     (empty? @(:task-futures runtime)))
+            (let [tasks     (store/get-task-runs (:store ctx) run-id)
+                  aborting? (aborting-task-failure? runtime tasks)]
+              (when-not aborting?
+                (schedule-ready-tasks! ctx run-id tasks (get-in runtime [:pipeline :max-parallelism])))
+              (if (and (not aborting?)
+                       (all-completed? tasks)
+                       (empty? @(:task-futures runtime)))
                 (finalize-terminal-run!
                  ctx
                  run-id
                  {:run/status      :done
                   :run/finished-at (System/currentTimeMillis)})
-
-                :else
                 (do
                   (Thread/sleep 50)
                   (recur)))))))
@@ -805,20 +946,21 @@
                             :task/created-at now})
                          (:tasks pipeline))
         runtime    (merge prepared-runtime
-                          {:config       config
+                          {:pipeline     pipeline
+                           :trace        (ml/local-context)
+                           :config       config
                            :results      (atom {})
                            :task-futures (atom {})
-                           :scheduler    (atom nil)
                            :completion   (promise)
                            :halted?      (atom false)})
         run-handle (Run. ctx run-id)]
     (store/create-run! store run task-runs)
     (swap! (:runs ctx) assoc run-id runtime)
+    (log-run-state! ctx run)
     (try
-      (reset! (:scheduler runtime)
-        (.submit ^ExecutorService (:executor ctx)
-                 ^Runnable
-                 #(run-scheduler! ctx run-id)))
+      (.submit ^ExecutorService (:executor ctx)
+               ^Runnable
+               #(run-scheduler! ctx run-id))
       (catch Throwable error
         (infrastructure-failure! ctx run-id error)))
     run-handle))
@@ -847,7 +989,7 @@
   (let [ctx (run-context run)
         id  (run-id run)]
     (when (= :running (:run/status (store/get-run (:store ctx) id)))
-      (store/update-run! (:store ctx) id {:run/status :paused}))
+      (log-run-state! ctx (store/update-run! (:store ctx) id {:run/status :paused})))
     run))
 
 
@@ -856,7 +998,7 @@
   (let [ctx (run-context run)
         id  (run-id run)]
     (when (= :paused (:run/status (store/get-run (:store ctx) id)))
-      (store/update-run! (:store ctx) id {:run/status :running}))
+      (log-run-state! ctx (store/update-run! (:store ctx) id {:run/status :running})))
     run))
 
 
@@ -898,6 +1040,34 @@
     run))
 
 
+(defn delete-pipeline!
+  "Delete a version, or a whole pipeline with :latest-version, and its completed runs."
+  [ctx name options]
+  (ensure-open-context! ctx)
+  (let [busy-run? (:busy-run? options)
+        result    (store/delete-pipeline! (:store ctx)
+                                          name
+                                          (assoc options
+                                            :busy-run?
+                                            (fn [id]
+                                              (or (and busy-run? (busy-run? id))
+                                                  (when-let [runtime (get @(:runs ctx) id)]
+                                                    (or (and (:completion runtime) (not (realized? (:completion runtime))))
+                                                        (seq (some-> runtime
+                                                                     :task-futures
+                                                                     deref))))))))
+        ids       (set (:run-ids result))]
+    (swap! (:runs ctx) #(apply dissoc % ids))
+    (try
+      (artifact/delete-runs! (:artifact-dir ctx) ids)
+      result
+      (catch Exception error
+        (ml/log :collet/artifact-cleanup-failed :run-ids ids :message (ex-message error))
+        (assoc result
+          :cleanup-warning
+          "History was deleted, but some internal output files could not be removed. Check the server logs.")))))
+
+
 (defn close
   "Stops active runs, closes the executor, and always closes the Store."
   [ctx]
@@ -913,22 +1083,23 @@
          (.awaitTermination ^ExecutorService (:executor ctx)
                             5
                             TimeUnit/SECONDS)
-         (doseq [[run-id runtime] @(:runs ctx)
-                 :let             [run (store/get-run (:store ctx) run-id)]]
-           (when (and (contains? terminal-run-statuses (:run/status run))
-                      (or (nil? (:task-futures runtime))
-                          (empty? @(:task-futures runtime))))
-             (try
-               (release-context-artifacts! ctx run-id runtime)
-               (catch Throwable error
-                 (ml/log :collet/artifact-cleanup-failed
-                         :run-id run-id
-                         :message (ex-message error)))))
-           (when-let [results (:results runtime)]
-             (reset! results {}))
-           (when (and (:completion runtime)
-                      (not (realized? (:completion runtime))))
-             (deliver-run! ctx run-id run)))))
+         (doseq [[run-id {:keys [results task-futures completion]}] @(:runs ctx)]
+           (let [run                (store/get-run (:store ctx) run-id)
+                 released-artifacts (when (and (contains? terminal-run-statuses (:run/status run))
+                                               (empty? (some-> task-futures
+                                                               deref)))
+                                      (try
+                                        (:released-artifacts (store/finalize-run! (:store ctx) run-id {} #{}))
+                                        (catch Throwable error
+                                          (ml/log :collet/artifact-cleanup-failed
+                                                  :run-id run-id
+                                                  :message (ex-message error))
+                                          nil)))]
+             (when results
+               (reset! results {}))
+             (delete-released-artifacts! ctx run-id released-artifacts)
+             (when (and completion (not (realized? completion)))
+               (deliver-run! ctx run-id run))))))
       (finally
        (store/close! (:store ctx)))))
   nil)

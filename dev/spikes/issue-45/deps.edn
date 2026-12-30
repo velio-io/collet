@@ -1,6 +1,6 @@
 {:paths ["src"]
 
- :deps {org.clojure/clojure {:mvn/version "1.12.5"}
+ :deps {org.clojure/clojure {:mvn/version "1.12.8"}
         org.clojure/data.json {:mvn/version "2.5.2"}
         io.velio/collet-core {:local/root "../../../collet-core"}
         io.velio/collet-action-s3 {:local/root "../../../collet-action-s3"}
@@ -22,7 +22,7 @@
   ;; in a short-lived helper JVM instead of overriding it with Collet's Arrow
   ;; 19 runtime. :replace-deps makes an accidental classpath merge observable.
   :lance-java-aligned
-  {:replace-deps {org.clojure/clojure                 {:mvn/version "1.12.5"}
+  {:replace-deps {org.clojure/clojure                 {:mvn/version "1.12.8"}
                   org.duckdb/duckdb_jdbc              {:mvn/version "1.5.5.1"}
                   org.lance/lance-core                {:mvn/version "9.0.1"}
                   org.apache.arrow/arrow-vector       {:mvn/version "18.3.0"}
@@ -37,7 +37,7 @@
   ;; This intentionally unsupported override reproduces the original spike
   ;; configuration. It is diagnostic-only and can never qualify Lance.
   :lance-java-forced-arrow19
-  {:replace-deps {org.clojure/clojure                 {:mvn/version "1.12.5"}
+  {:replace-deps {org.clojure/clojure                 {:mvn/version "1.12.8"}
                   org.duckdb/duckdb_jdbc              {:mvn/version "1.5.5.1"}
                   org.lance/lance-core                {:mvn/version "9.0.1"}
                   org.apache.arrow/arrow-vector       {:mvn/version "19.0.0"}

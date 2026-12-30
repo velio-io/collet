@@ -72,7 +72,11 @@ version:
 |---|---|
 | `fix: ...` | Patch |
 | `feat: ...` | Minor |
-| `type!: ...` or `BREAKING CHANGE:` | Major |
+| `type!: ...` or `BREAKING CHANGE:` | Minor below `1.0.0`, major from `1.0.0` |
+
+A breaking change moves `0.2.8` to `0.3.0`. Planning never moves a
+package to `1.0.0`. When a package has a stable API, change this rule in
+`version-type` in `build/src/collet/build.clj`.
 
 Package Markdown, tests, test resources, sample configs, and development files are
 ignored. A remaining package change with no release-producing conventional commit
@@ -216,7 +220,7 @@ core_version=${core_tag##*@}
 revision=$(git rev-parse "$tag^{}")
 image="velioio/collet:$app_version"
 
-docker build -f collet-app/Dockerfile \
+docker build --pull -f collet-app/Dockerfile \
   --build-arg COLLET_CORE_VERSION="$core_version" \
   --build-arg COLLET_VERSION="$app_version" \
   --build-arg COLLET_REVISION="$revision" \

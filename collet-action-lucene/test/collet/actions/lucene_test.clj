@@ -5,7 +5,9 @@
    [clojure.test :refer [are deftest is testing use-fixtures]]
    [collet.action :as action]
    [collet.actions.lucene :as sut]
+   [collet.arrow :as arrow]
    [collet.core :as collet]
+   [collet.stream :as stream]
    [collet.test-fixtures :as tf]
    [tech.v3.dataset :as ds])
   (:import [clojure.lang ExceptionInfo]
@@ -1031,6 +1033,71 @@
          (cleanup-dir index-path))))))
 
 
+(deftest index-input-is-classified-and-consumed-once
+  (doseq [items [[{:id 2} {:id 1}]
+                 [(ds/->dataset {:id [2]}) (ds/->dataset []) (ds/->dataset {:id [1]})]
+                 []]]
+    (let [path  (create-temp-index)
+          opens (atom 0)]
+      (try
+        (is (= (if (seq items) 2 0)
+               (:indexed (sut/index! {:index-path path :input (tf/counted-input opens items)}))))
+        (is (= 1 @opens))
+        (finally (cleanup-dir path))))))
+
+
+(deftest index-borrows-one-reader-and-preserves-batch-numbers
+  (doseq [fail? [false true]]
+    (let [path    (create-temp-index)
+          events  (atom [])
+          batches [(ds/->dataset {:id [2 3]}) (ds/->dataset []) (ds/->dataset {:id [1]})]
+          input   (stream/managed-view (tf/tracked-reader events batches) {} #(swap! events conj :dispose))]
+      (try
+        (stream/with-resources
+         (let [index #(sut/index! {:index-path     path
+                                   :input          input
+                                   :commit-every-n 1
+                                   :progress-fn    (fn [{:keys [indexed]}]
+                                                     (swap! events conj indexed)
+                                                     (when fail? (throw (ex-info "Progress failed" {}))))})]
+           (if fail?
+             (is (thrown-with-msg? Exception #"Progress failed" (index)))
+             (is (= 3 (:indexed (index)))))
+           (is (= (if fail?
+                    [:open :read 1 :close]
+                    [:open :read 1 2 :read :read 3 :close])
+                  @events))
+           (is (= 3 (count input)))))
+        (let [docs (sut/search {:index-path path :query "*:*"})]
+          (is (= (if fail?
+                   [["2" "batch-0" 0]]
+                   [["1" "batch-2" 0] ["2" "batch-0" 0] ["3" "batch-0" 1]])
+                 (sort (map (juxt :id :source-path :row-number) (ds/rows docs))))))
+        (finally (stream/close! input) (cleanup-dir path))))))
+
+
+(deftest index-ignores-absent-batches-and-keeps-empty-batch-numbers
+  (let [path    (create-temp-index)
+        events  (atom [])
+        batches [nil (ds/->dataset {:id [1 2]}) nil (ds/->dataset [])
+                 (ds/->dataset {:id [3 4]}) (ds/->dataset {:id [5]})]
+        input   (stream/view (tf/tracked-reader events batches) {})]
+    (try
+      (is (thrown-with-msg? Exception
+                            #"stop"
+                            (sut/index! {:index-path     path
+                                         :input          input
+                                         :commit-every-n 1
+                                         :progress-fn    (fn [{:keys [indexed]}]
+                                                           (swap! events conj indexed)
+                                                           (when (= indexed 3) (throw (ex-info "stop" {}))))})))
+      (is (= [:open :read :read 1 2 :read :read :read 3 :close] @events))
+      (is (= [["1" "batch-0" 0] ["2" "batch-0" 1] ["3" "batch-2" 0]]
+             (sort (map (juxt :id :source-path :row-number)
+                        (ds/rows (sut/search {:index-path path :query "*:*"}))))))
+      (finally (cleanup-dir path)))))
+
+
 (deftest index-backward-compat-test
   (testing "index! backward compatibility with :docs-path"
     (let [index-path (create-temp-index)
@@ -1144,3 +1211,24 @@
           (is (= 0 (:failed result))))
         (finally
          (cleanup-dir index-path))))))
+
+
+(deftest stored-batches-index-logical-values-test
+  (let [index-path (create-temp-index)
+        file       (File/createTempFile "lucene-stored-" ".arrow")
+        columns    {:version 1
+                    :fields  [{:key :label :name "stored_label" :type :string}
+                              {:key :took :name "took" :type :duration}]}
+        rows       [{:label "ada" :took (java.time.Duration/ofSeconds 5)}]
+        fields     (fn [input]
+                     (sut/index! {:index-path index-path :input input :open-mode :create})
+                     (->> (ds/rows (sut/search {:index-path index-path :query "*:*"}))
+                          (mapv #(select-keys % [:label :took :stored_label]))))]
+    (try
+      (with-open [writer ^java.io.Closeable (arrow/make-writer file columns)]
+        (arrow/write writer rows))
+      (is (= "ada" (:label (first (fields rows)))))
+      (is (= (fields rows) (fields (arrow/read-dataset file columns))))
+      (finally
+       (.delete file)
+       (cleanup-dir index-path)))))
