@@ -186,6 +186,9 @@ For a major release, putting `!` before the colon is the clearest title form:
 present in the final squash commit message; it is not inferred from the pull request
 description.
 
+Below `1.0.0`, a breaking change produces a minor release instead, so `0.2.8`
+becomes `0.3.0`.
+
 When several release-producing commits have accumulated since a package's latest
 tag, the highest change wins. Starting from `1.2.3`, a `fix:` followed by a `feat:`
 produces `1.3.0`; adding any `!` or `BREAKING CHANGE:` commit produces `2.0.0`.

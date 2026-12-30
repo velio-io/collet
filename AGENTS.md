@@ -263,7 +263,8 @@ change. Check the diff and the affected callers, including package tests.
 - Kmono derives independent versions from landed conventional commits and
   package tags, not branch names or a source version file.
 - `fix:` produces a patch, `feat:` a minor, and `type!:` or a
-  `BREAKING CHANGE:` footer a major version.
+  `BREAKING CHANGE:` footer a major version. Below `1.0.0`, a breaking change
+  produces a minor.
 - Documentation, tests, test resources, configs, and development files are
   ignored for package selection. A runtime change without a release-producing
   landed commit makes release planning fail.

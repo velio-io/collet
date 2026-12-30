@@ -168,6 +168,20 @@
            (is (= "1.2.4" (get-in releases ['example/pkg-cli :version])))))))))
 
 
+(deftest breaking-changes-stay-below-1-0-until-a-stable-release
+  (doseq [[message expected] [["fix: correct A" "0.2.9"]
+                              ["feat!: replace A API" "0.3.0"]
+                              ["fix: correct A\n\nBREAKING CHANGE: replace A API" "0.3.0"]]]
+    (testing message
+      (with-workspace
+       (fn [root]
+         (tag-all! root "0.2.8")
+         (change! root :pkg-a message)
+         (let [releases (build/release-packages (build/load-packages {:dir root :changes? true}))]
+           (is (= expected (get-in releases ['example/pkg-a :version])))
+           (is (= "0.2.9" (get-in releases ['example/pkg-b :version])))))))))
+
+
 (deftest newly-declared-package-can-bootstrap-without-a-fabricated-tag
   (with-workspace
    (fn [root]

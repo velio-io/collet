@@ -28,6 +28,15 @@
   (get-in package [:deps-edn :collet/artifact]))
 
 
+(defn- version-type
+  "Treat a breaking change as a minor bump until the package reaches 1.0."
+  [package]
+  (let [change (conventional/version-fn package)]
+    (if (and (= :major change) (str/starts-with? (:version package) "0."))
+      :minor
+      change)))
+
+
 (defn load-packages
   "Resolve Kmono versions, optionally applying changes or explicit versions."
   [{:keys [dir versions compatibility-versions changes?] :as opts}]
@@ -65,7 +74,7 @@
           (let [next       (->> resolved
                                 (kmono.version/resolve-package-changes root)
                                 (kmono.version/inc-package-versions
-                                 conventional/version-fn))
+                                 version-type))
                 unreleased (filter #(and (not (initial (:fqn %)))
                                          (seq (:commits %))
                                          (= (:version %)
