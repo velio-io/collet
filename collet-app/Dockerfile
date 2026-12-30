@@ -75,7 +75,7 @@ COPY collet-app/resources/jmx.yaml /app/jmx/jmx.yaml
 
 ARG TARGETPLATFORM
 ARG TINI_ARCH
-ARG WGET_VERSION=1.25.0-2ubuntu4.4
+ARG WGET_VERSION=1.25.0-2ubuntu4.5
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends wget="${WGET_VERSION}" && \
